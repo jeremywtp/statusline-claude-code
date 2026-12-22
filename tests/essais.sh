@@ -170,6 +170,14 @@ chaud() {  # chaud <script> <entrée> <fichier attendu> : rendu, attente d'un ca
   local t; t=$(date +%s)
   rendre "$1" "$2" > /dev/null; attendre "$3" "$t"; rendre "$1" "$2"
 }
+# chaud_base <entrée> : la même chose pour la base (`main`), qui calcule elle aussi quotas et
+# coûts en arrière-plan, avec ses caches et son verrou dans /tmp.
+chaud_base() {
+  local i p="/tmp/claude-sl-${UID_NUM}-${HASH_PROFIL}"
+  rendre "$S/sl/base.sh" "$1" > /dev/null; sleep 0.3
+  for ((i = 0; i < 60; i++)); do [ -s "$p-usage-cache" ] && [ ! -d "$p-rafraichir.lock.d" ] && break; sleep 0.25; done
+  rendre "$S/sl/base.sh" "$1"
+}
 profil_cache() { find "$CACHE" -mindepth 1 -maxdepth 1 -type d | head -1; }
 largeur_max() { texte | python3 -I -c 'import sys; print(max([len(l.rstrip("\n")) for l in sys.stdin] or [0]))'; }
 horloge() { python3 -I -c 'import time; print(time.time())'; }
@@ -330,7 +338,7 @@ ligne_jsonl 1800 req4 claude-haiku-5-5 150000 1000 0 0 > "$J2"   # palier > 100 
 vider_cache; T=$(chaud "$S/sl/v3.sh" normal.json usage | texte | sed -n 3p); montrer <<< "$T"
 verifie "coûts : 5 h = 0,22 \$ et 7 j = 2,42 \$ (calcul à la main, doublon de streaming écarté, palier Haiku 5.5)" '[[ $T == *"\$0.22 │ 7j"*"\$2.42 │ Fable"* ]]' "$T"
 if [ "$REF" = 1 ]; then
-  Tb=$(rendre "$S/sl/base.sh" normal.json | texte | sed -n 3p)
+  Tb=$(chaud_base normal.json | texte | sed -n 3p)
   cout() { grep -oE '\$[0-9]+\.[0-9]{2}' <<< "$1" | tr '\n' ' '; }
   verifie "mêmes coûts que la base sur les mêmes transcriptions" '[ "$(cout "$T")" = "$(cout "$Tb")" ]' "nouvelle : $(cout "$T") / base : $(cout "$Tb")"
 fi
@@ -345,11 +353,18 @@ verifie "une ligne tronquée puis une réponse de plus : les coûts suivent (0,6
 verifie "la transcription inchangée n'a pas été relue" '[ "$avant" = "$apres" ]'
 if [ "$REF" = 1 ]; then
   find /tmp/ -maxdepth 1 -name "claude-sl-${UID_NUM}-${HASH_PROFIL}-usage-*" -delete 2>/dev/null
-  Tb=$(rendre "$S/sl/base.sh" normal.json | texte | sed -n 3p)
-  printf '  note   la base, avec la ligne tronquée : %s(elle cesse de lire au premier JSON invalide)\n' "$(cout "$Tb")"
+  Tb=$(chaud_base normal.json | texte | sed -n 3p)
+  verifie "mêmes coûts que la base malgré la ligne tronquée" '[ "$(cout "$T")" = "$(cout "$Tb")" ]' "nouvelle : $(cout "$T") / base : $(cout "$Tb")"
 fi
 # Corpus sans ligne tronquée pour la suite des comparaisons avec la base.
 grep -v 'input_tok$' "$J1" > "$J1.propre"; mv "$J1.propre" "$J1"
+# Modèles 5.6 : au tarif des 5.5 (cache lu x0,05), pas à celui d'Opus 5 (1,25 $) ni de Sonnet 5 (0,50 $).
+J3="$HOME/.claude/projects/p1/aaaaaaaa-0000-0000-0000-000000000003.jsonl"
+{ ligne_jsonl 50 req6 claude-opus-5-6 100000 10000 0 1000000       # 0,40 + 0,20 + 0,20 = 0,80 $
+  ligne_jsonl 40 req7 claude-sonnet-5-6 100000 10000 0 1000000     # 0,20 + 0,10 + 0,10 = 0,40 $
+} > "$J3"
+perimer usage; T=$(chaud "$S/sl/v3.sh" normal.json usage | texte | sed -n 3p)
+verifie "Opus 5.6 et Sonnet 5.6 : 1,20 \$ de plus (1,82 \$ et 4,02 \$)" '[[ $T == *"\$1.82 │ 7j"*"\$4.02 │ Fable"* ]]' "$T"
 
 # ----------------------------------------------------------------------------
 titre "10. Le rendu n'attend ni le réseau ni git"
@@ -359,6 +374,12 @@ FAUX_LENTEUR=3 rendre "$S/sl/v3.sh" normal.json > "$S/out/lent.txt"
 d=$(python3 -I -c 'import sys; print(int((float(sys.argv[2]) - float(sys.argv[1])) * 1000))' "$t0" "$(horloge)")
 verifie "API et statut qui mettent 3 s à répondre : barre rendue en moins d'une seconde (${d} ms)" '[ "$d" -lt 1000 ] && [ "$(wc -l < "$S/out/lent.txt")" -eq 3 ]'
 attendre usage
+# Rendu annulé par Claude Code : tout son groupe de processus est tué, l'arrière-plan doit finir.
+vider_cache
+FAUX_LENTEUR=1 python3 -I -c 'import os, sys; os.setpgid(0, 0); os.execv("/bin/bash", ["bash", "-c", "\"$0\" < \"$1\" > /dev/null 2>&1; sleep 5", *sys.argv[1:]])' "$S/sl/v3.sh" "$S/out/normal.json" & g=$!
+for ((i = 0; i < 80; i++)); do [ -n "$(find "$CACHE" -name verrou.d 2>/dev/null)" ] && break; sleep 0.05; done
+kill -TERM -- "-$g" 2>/dev/null; wait "$g" 2>/dev/null
+verifie "rendu tué avec son groupe : le rafraîchissement va au bout" 'attendre usage'
 ( cd "$S/proj/site" && "$VRAI_GIT" -c user.email=a@b -c user.name=x commit -qm 1 && "$VRAI_GIT" clone -q --bare . "$S/amont.git" && "$VRAI_GIT" remote add origin "$S/amont.git" && "$VRAI_GIT" fetch -q origin && "$VRAI_GIT" branch -q --set-upstream-to=origin/une-branche-au-nom-vraiment-tres-long-pour-voir ) > /dev/null 2>&1
 rm -f "$(profil_cache)"/git-*; t0=$(horloge)
 FAUX_FETCH_LENT=3 "$S/sl/v3.sh" < "$S/out/normal.json" 2>/dev/null | cat > "$S/out/fetch.txt"
@@ -398,7 +419,7 @@ titre "12. Même affichage que la base"
 if [ "$REF" = 1 ]; then
   normaliser() { texte | sed -E 's/[0-9]+h[0-9]+m/<durée>/g; s/[0-9]+j [0-9]+h/<durée>/g'; }
   perimer usage; chaud "$S/sl/v3.sh" normal.json usage > /dev/null
-  find /tmp/ -maxdepth 1 -name "claude-sl-${UID_NUM}-${HASH_PROFIL}-*" -delete 2>/dev/null; rendre "$S/sl/base.sh" normal.json > /dev/null
+  find /tmp/ -maxdepth 1 -name "claude-sl-${UID_NUM}-${HASH_PROFIL}-*" -delete 2>/dev/null; chaud_base normal.json > /dev/null
   ecarts=0; n=0
   while IFS= read -r filtre; do
     [ -n "$filtre" ] || continue
@@ -410,6 +431,8 @@ if [ "$REF" = 1 ]; then
   done <<'CAS'
 .
 .model.display_name = "Opus 5.5" | .effort.level = "low"
+.model.display_name = "Opus 5.6" | .effort.level = "xhigh"
+.model.display_name = "Sonnet 5.6" | .effort.level = "xhigh"
 .model.display_name = "Opus 4.8" | .effort.level = "xhigh"
 .model.display_name = "Sonnet 5.5" | .effort.level = "max" | .fast_mode = true
 .model.display_name = "Sonnet 4.6" | .effort.level = "xhigh"
