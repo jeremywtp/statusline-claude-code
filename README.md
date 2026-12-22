@@ -42,11 +42,13 @@ Opus 5.6 ▌▌▌▌▌ │ my-project │ v2.1.355 ●
 - Quota 5 heures : mini-barre + pourcentage + timer avant reset + **cout 5h**. Le segment est **masque** (separateur compris) tant que l'API ne rapporte pas de fenetre 5h en cours : `five_hour: null` (observe depuis le 31/10/2026 sur Max 20x, ou seules les limites hebdo `weekly_all` / `weekly_scoped` restent exposees) ou `resets_at` deja passe — meme regle que Claude Code, qui documente ce champ comme optionnel. Il revient de lui-meme des que l'API rapporte une fenetre
 - Quota 7 jours : mini-barre + pourcentage + timer avant reset + **cout hebdo reel** (`seven_day`, sinon l'entree `weekly_all` de `limits[]`)
 - **Quota Fable 7j** : pourcentage seul, label or/ambre — Fable (5, 5.1 et 5.2) a sa propre limite hebdo, exposee par l'API dans `limits[]` (premiere entree `weekly_scoped` dont `scope.model.display_name` **contient** `fable` — test regex insensible a la casse, pas une egalite stricte, donc valable quelle que soit la version : verifie en session Fable 5.2 le 10/11/2026). Le segment est masque si le compte n'a pas de limite dediee
-- Donnees recuperees via l'API OAuth Anthropic (cache 300s, backoff 429 10min, verrou mkdir multi-instances). Une reponse est acceptee des qu'elle est un objet JSON portant `five_hour`, `seven_day` ou `limits` (meme a `null`) : exiger un `five_hour` non null figeait les pourcentages sur le dernier cache quand le compte n'a pas de fenetre 5h
+- Donnees recuperees via l'API OAuth Anthropic (cache 300s tenu a jour en arriere-plan, backoff 429 10min, un seul rafraichissement a la fois). Une reponse est acceptee des qu'elle est un objet JSON portant `five_hour`, `seven_day` ou `limits` (meme a `null`) : exiger un `five_hour` non null figeait les pourcentages sur le dernier cache quand le compte n'a pas de fenetre 5h
 
 ## Calcul des couts
 
 Les couts (5h et hebdo) sont calcules localement a partir des fichiers JSONL de conversation (`~/.claude/projects/**/*.jsonl`), en utilisant les prix officiels Anthropic. Le scan est limite aux fichiers modifies dans les 7 derniers jours (`find -mtime -7`) et ne retient que les messages `type == "assistant"` posterieurs au debut de la fenetre hebdo.
+
+**Calcul en arriere-plan, un extrait par JSONL** : le rendu ne lit que le cache. Quand il est perime, il lance `statusline.sh --rafraichir` en processus detache, dans son propre groupe : Claude Code peut annuler un rendu sans interrompre le calcul. Chaque JSONL donne un extrait (horodatage, `requestId`, modele, compteurs de tokens ; aucun texte de conversation) garde dans `~/.claude/statusline-extraits/` et refait seulement quand le JSONL a change. Mesure le 22/12/2026 sur 612 JSONL recents (6,6 Go) : 15 s au tout premier passage, 1 a 2 s ensuite, montants identiques a l'ancien calcul. Avant, toute la semaine etait relue dans le rendu (29 a 45 s) : Claude Code l'annulait avant la fin, les chiffres restaient figes et l'API etait rappelee en boucle jusqu'au 429.
 
 Les messages sont **dedupliques par `requestId`** (`group_by(.reqId) | map(last)`) : le streaming ecrit plusieurs lignes JSONL pour une meme requete, seule la derniere porte les compteurs de tokens definitifs.
 
@@ -278,21 +280,21 @@ Tous les fichiers `/tmp` sont prefixes par l'UID de l'utilisateur (`/tmp/claude-
 | `~/.claude/settings.json` | Config Claude Code (statusLine) | — |
 | `~/.claude/week-session` | Persistance fenetre hebdo (`resets_at\|WEEK_START`) | Jusqu'au reset |
 | `~/.claude/usage-session` | Persistance durable API usage (5 champs : %, timers, quota Fable) — fallback si cache /tmp vide | Jusqu'au prochain succes API |
+| `~/.claude/statusline-extraits/` | Un extrait par JSONL de la semaine (compteurs de tokens seulement), pour le calcul des couts. Peut etre supprime : il est reconstruit | 8 jours |
 | `/tmp/claude-sl-<uid>-usage-cache` | Cache API OAuth (quotas 5h/7j/Fable + couts, 7 champs) | 300s |
 | `/tmp/claude-sl-<uid>-usage-backoff` | Backoff 429 — empeche les appels API pendant 10 min | 600s |
-| `/tmp/claude-sl-<uid>-usage.lock.d` | Verrou mkdir — un seul appel API a la fois (multi-instances, casse si orphelin > 30s) | — |
+| `/tmp/claude-sl-<uid>-rafraichir.lock.d` | Verrou mkdir — un seul rafraichissement d'arriere-plan a la fois (PID et date ; repris si le processus n'existe plus, ou apres 15 min) | — |
 | `/tmp/claude-sl-<uid>-git-<cksum>` | Cache git status par repertoire (incl. `↑N ↓N` ahead/behind) | 5s |
 | `/tmp/claude-sl-<uid>-fetch-<cksum>` | Lock auto-fetch par repertoire — empeche les fetch trop frequents | 300s |
 | `/tmp/claude-sl-<uid>-status-cache` | Cache status Claude (status.claude.com) | 60s |
-| `/tmp/claude-sl-<uid>-week-raw-XXXXXX` | `mktemp` par process — lignes JSONL brutes de la fenetre hebdo. Supprime en fin de calcul ; les orphelins de plus de 5 min sont purges au run suivant | Ephemere |
-| `/tmp/claude-sl-<uid>-api-XXXXXX` | `mktemp` par process — corps de la reponse API OAuth, supprime apres lecture | Ephemere |
+| `/tmp/claude-sl-<uid>-api-XXXXXX` | `mktemp` par process — fichiers de travail du rafraichissement (reponse API, ecriture des caches), supprimes apres usage ; les orphelins de plus de 15 min sont purges | Ephemere |
 
 ## Resilience API
 
 L'API `/api/oauth/usage` est sujette a du rate limiting (429). Le script combine plusieurs mecanismes de protection :
 
-- **Backoff 429** : apres un 429, attend 10 min avant de reessayer (`/tmp/claude-sl-usage-backoff`)
-- **Verrou mkdir** : un seul process appelle l'API a la fois (`mkdir` atomique, portable macOS/Linux — un verrou orphelin est casse apres 30s). Les autres instances utilisent le cache
+- **Backoff 429** : apres un 429, attend 10 min avant de rappeler l'API (`/tmp/claude-sl-<uid>-usage-backoff`) ; les couts, purement locaux, continuent d'etre recalcules
+- **Un seul rafraichissement a la fois** : verrou `mkdir` atomique, portable macOS/Linux ; les autres instances affichent le cache. Les quotas sont ecrits dans le cache avant le calcul des couts : un arret en route ne fait pas rappeler l'API au rendu suivant
 - **Fallback 3 niveaux** pour ne jamais perdre les donnees :
   1. **API OK (200)** — met a jour le cache `/tmp` + le fichier durable `~/.claude/usage-session`
   2. **API echouee + cache existant** — recalcule les couts depuis les JSONL, preserve les quotas du cache
@@ -308,7 +310,7 @@ Un second compte Claude tourne dans son propre profil : `CLAUDE_CONFIG_DIR=~/.cl
 |---|---|---|
 | Jeton OAuth (quotas 5h / 7j / Fable) | Trousseau `Claude Code-credentials` (macOS) ou `~/.claude/.credentials.json` (Linux) | Trousseau `Claude Code-credentials-<8 hex>` (macOS) ou `<profil>/.credentials.json` (Linux) — **jamais** de repli sur le jeton du profil par defaut |
 | Caches `/tmp` (usage, backoff, verrou, git, status) | `/tmp/claude-sl-<uid>-...` | `/tmp/claude-sl-<uid>-<8 hex>-...` |
-| Fichiers durables (`usage-session`, `week-session`) et `settings.json` lu en repli | `~/.claude/` | `<profil>/` |
+| Fichiers durables (`usage-session`, `week-session`, `statusline-extraits/`) et `settings.json` lu en repli | `~/.claude/` | `<profil>/` |
 | JSONL scannes pour les couts | `~/.claude/projects/` | `<profil>/projects/` |
 
 `<8 hex>` = les 8 premiers caracteres du sha256 du chemin `CLAUDE_CONFIG_DIR` tel qu'il est exporte : c'est le suffixe que Claude Code donne lui-meme a l'entree Trousseau du profil.

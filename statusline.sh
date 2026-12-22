@@ -11,8 +11,9 @@ set -euo pipefail
 # qui attend "8,0" et fait tomber tous les pourcentages/couts a 0).
 export LC_NUMERIC=C
 
-# --- Lecture du JSON stdin (une seule fois) ---
-INPUT=$(cat)
+# --- Lecture du JSON stdin (une seule fois ; rien a lire en mode --rafraichir) ---
+INPUT=""
+[ "${1:-}" = "--rafraichir" ] || INPUT=$(cat)
 
 # --- Couleurs ANSI ---
 # Palette 256 (codes >= 16) pour un rendu identique sur tous les terminaux.
@@ -62,6 +63,543 @@ fi
 
 # --- Prefixe caches /tmp/ isole par UID (multi-user safe) et par profil ---
 _SL_PREFIX="/tmp/claude-sl-$(id -u 2>/dev/null || echo 0)${_PROFILE_SUFFIX}"
+
+# ============================================================================
+# RAFRAICHISSEMENT D'ARRIERE-PLAN
+# Tout ce qui est lent ou sort sur le reseau se fait ici, hors du rendu : statut de Claude,
+# API des quotas, lecture des JSONL pour les couts. Le rendu ne lit que des caches et reste
+# immediat : Claude Code annule un rendu en cours des qu'un autre arrive, et un calcul fait
+# dans le rendu etait perdu. Lance par le rendu (« statusline.sh --rafraichir <version> »),
+# un seul a la fois par profil.
+# ============================================================================
+STATUS_CACHE="${_SL_PREFIX}-status-cache"
+STATUS_CACHE_TTL=60
+
+_status_stale() {
+  [ ! -f "$STATUS_CACHE" ] && return 0
+  [ $(($(date +%s) - $(stat -c %Y "$STATUS_CACHE" 2>/dev/null || echo 0))) -gt "$STATUS_CACHE_TTL" ]
+}
+
+USAGE_CACHE="${_SL_PREFIX}-usage-cache"
+USAGE_CACHE_TTL=300
+USAGE_BACKOFF_FILE="${_SL_PREFIX}-usage-backoff"
+USAGE_BACKOFF_TTL=600
+USAGE_SESSION_FILE="$CLAUDE_DIR/usage-session"
+
+usage_cache_stale() {
+  [ ! -f "$USAGE_CACHE" ] && return 0
+  local now file_age
+  now=$(date +%s)
+  file_age=$(stat -c %Y "$USAGE_CACHE" 2>/dev/null || echo 0)
+  [ $((now - file_age)) -gt "$USAGE_CACHE_TTL" ]
+}
+
+# Backoff actif apres un 429 : attendre 10 min avant de rappeler l'API (les couts, eux,
+# continuent d'etre recalcules : ils ne viennent que des JSONL locaux)
+usage_in_backoff() {
+  [ ! -f "$USAGE_BACKOFF_FILE" ] && return 1
+  local now file_age
+  now=$(date +%s)
+  file_age=$(stat -c %Y "$USAGE_BACKOFF_FILE" 2>/dev/null || echo 0)
+  [ $((now - file_age)) -le "$USAGE_BACKOFF_TTL" ]
+}
+
+# Fichiers durables du profil (survivent aux purges de /tmp et aux redemarrages)
+WEEK_SESSION_FILE="$CLAUDE_DIR/week-session"
+EXTRACT_DIR="$CLAUDE_DIR/statusline-extraits/v1"   # changer v1 si le format des extraits change
+
+refresh_status() {
+  local _tmp
+  # summary.json inclut incidents, composants et maintenances programmees
+  _STATUS_JSON=$(curl -sf --max-time 3 "https://status.claude.com/api/v2/summary.json" 2>/dev/null) || _STATUS_JSON=""
+  _tmp=$(mktemp "${_SL_PREFIX}-api-XXXXXX") || return 0
+  if [ -n "$_STATUS_JSON" ] && echo "$_STATUS_JSON" | jq -r '
+      # Severite des incidents non resolus
+      (
+        [.incidents // [] | .[] | select(.resolved_at == null) | .impact] |
+        if any(. == "critical") then 4
+        elif any(. == "major") then 3
+        elif any(. == "minor") then 2
+        else 0 end
+      ) as $inc |
+      # Severite des composants (pire etat)
+      (
+        [.components // [] | .[] | .status] |
+        if any(. == "major_outage") then 4
+        elif any(. == "partial_outage") then 3
+        elif any(. == "degraded_performance") then 2
+        elif any(. == "under_maintenance") then -1
+        else 0 end
+      ) as $comp |
+      # Maintenance en cours
+      (
+        [.scheduled_maintenances // [] | .[] | select(.status == "in_progress")] | length > 0
+      ) as $maint |
+      # Priorite : pire severite, puis maintenance
+      if ($inc >= $comp and $inc > 0) then
+        (if $inc >= 4 then "critical" elif $inc >= 3 then "major" else "minor" end)
+      elif $comp > 0 then
+        (if $comp >= 4 then "critical" elif $comp >= 3 then "major" else "minor" end)
+      elif $comp == -1 or $maint then "maintenance"
+      else "none" end
+    ' > "$_tmp" 2>/dev/null && [ -s "$_tmp" ]; then
+    mv -f "$_tmp" "$STATUS_CACHE" 2>/dev/null || true
+  else
+    # Pas de reponse : garder le dernier etat connu, nouvel essai dans 60 s
+    rm -f "$_tmp"
+    [ ! -f "$STATUS_CACHE" ] || touch "$STATUS_CACHE" 2>/dev/null || true
+  fi
+}
+
+# --- Extraction d'un JSONL ---
+# Un enregistrement par LIGNE JSONL (cle reqId nue, la dedup par requete se fait plus
+# bas : derniere ligne = compteurs definitifs), portant un tableau attempts des tentatives
+# facturables. Cas normal : 1 tentative = usage de premier niveau. Cas fallback cote
+# serveur (refus Fable / Opus 5 a 5.6 / Sonnet 5.5 et 5.6 -> modele de repli) : usage.iterations est le
+# registre officiel de facturation, chaque tentative etant facturee au tarif de SON modele et
+# a SA vitesse (un repli peut surcharger speed ; a defaut, speed de la requete). Une tentative
+# sans aucun output (refus avant le premier token) n'est pas facturee, de meme qu'un refus sec
+# (stop_reason refusal sans output) hors fallback -> attempts vide, ce qui neutralise aussi
+# les lignes de streaming intermediaires de la meme requete.
+# Lecture ligne par ligne (-R + fromjson?) : une ligne tronquee, celle qu'une session est en
+# train d'ecrire, est ignoree au lieu d'arreter la lecture du fichier.
+EXTRACT_JQ='
+  fromjson? | select(type == "object" and .type == "assistant" and .timestamp != null and .message.model != null) |
+  .message.model as $m | (.message.usage.speed // "standard") as $sp |
+  (.message.usage.iterations // []) as $its |
+  {ts: .timestamp, reqId: (.requestId // ""),
+   web_search: (.message.usage.server_tool_use.web_search_requests // 0),
+   attempts: (
+     if ($its | length) > 1 then
+       [ $its[] | select((.output_tokens // 0) > 0) |
+         {model: (.model // $m), speed: (.speed // $sp),
+          input: (.input_tokens // 0), output: (.output_tokens // 0),
+          cache_5m: (.cache_creation.ephemeral_5m_input_tokens // 0),
+          cache_1h: (.cache_creation.ephemeral_1h_input_tokens // 0),
+          cache_read: (.cache_read_input_tokens // 0)} ]
+     elif ((.message.stop_reason // "") == "refusal") and ((.message.usage.output_tokens // 0) == 0) then
+       []
+     else
+       [ .message.usage |
+         {model: $m, speed: $sp,
+          input: (.input_tokens // 0), output: (.output_tokens // 0),
+          cache_5m: (.cache_creation.ephemeral_5m_input_tokens // 0),
+          cache_1h: (.cache_creation.ephemeral_1h_input_tokens // 0),
+          cache_read: (.cache_read_input_tokens // 0)} ]
+     end)}'
+
+# Prix officiels Anthropic (USD / MTok) — verifies le 22/12/2026 sur
+# platform.claude.com/docs/en/about-claude/pricing (Fable 5.2, Fable 5.1, Fable 5, Opus 5.6,
+# Opus 5.5, Opus 5, Opus 4.8, Sonnet 5.6, Sonnet 5.5, Sonnet 5, Haiku 5.5 inclus). Dernier
+# recoupement avec le catalogue embarque de Claude Code (pricing_tiers) : 2.1.322, le 10/11/2026 ;
+# il n est plus lisible dans les binaires recents (constate sur 2.1.352 a 2.1.355). Regle des
+# caches : write 5 min = x1.25 input, write 1h = x2 input, read = x0.1 input, sauf Fable 5.2 /
+# 5.1 et Mythos 5.2 / 5.1 (read x0.025) et Opus 5.6 / 5.5 et Sonnet 5.6 / 5.5 (read x0.05). En
+# fast mode, les memes multiplicateurs de cache s'appliquent au tarif input fast. Haiku 5.5 est
+# le seul modele a tarif par palier de longueur de prompt (tout x5 au-dela de 100K tokens de
+# prompt, output compris) : le palier est evalue par tentative, exactement comme le fait Claude
+# Code pour cost.total_cost_usd.
+# Source UNIQUE partagee par les couts 7j et 5h : le jq de refresh_usage l'injecte telle
+# quelle (chaine shell simple quote : pas d'apostrophe dans les commentaires jq).
+# Etape 1 : dedup par requete (le streaming ecrit plusieurs lignes JSONL par requete, seule
+# la derniere porte les compteurs definitifs). Etape 2 : une entree par tentative facturable
+# (attempts), le web search etant rattache a la derniere tentative, celle qui a servi la
+# reponse. Etape 3 : tarif par modele.
+COST_MAP_JQ='
+    group_by(.reqId) | map(last) |
+    [ .[] | . as $r | $r.attempts | to_entries[] |
+      .value + {web_search: (if .key == (($r.attempts | length) - 1) then $r.web_search else 0 end)} ] |
+    map(
+      .input as $in | .output as $out |
+      .cache_5m as $c5 | .cache_1h as $c1 |
+      .cache_read as $cr | (.web_search // 0) as $ws |
+      # Web search cote serveur : $10 / 1000 requetes quel que soit le modele (web fetch gratuit).
+      ($ws * 0.01) +
+      if (.model // "" | test("fable-5-2|mythos-5-2")) then
+        # Fable 5.2 / Mythos 5.2 (sortis le 09/11/2026, cible de l alias fable de Claude Code) :
+        # standard $8/$40 (20 % sous Fable 5.1), caches write $10 / $16, cache read x0.025
+        # ($0.20). Premier Fable a fast mode : $16/$80 (x2), caches $20 / $32 / $0.40 (page de
+        # prix et tarifs fast en dur dans le binaire Claude Code 2.1.322 ; non mesure en session
+        # reelle, le fast mode se payant en credits d usage). Ecart mesure contre
+        # cost.total_cost_usd sur une session reelle standard (4 requetes, $0.8031958) : 0 %.
+        # Doit rester AVANT fable|mythos, qui le facturerait au tarif Fable 5 ($10/$50, cache
+        # read $1).
+        if .speed == "fast" then
+          ($in*16 + $out*80 + $c5*20 + $c1*32 + $cr*0.4) / 1000000
+        else
+          ($in*8 + $out*40 + $c5*10 + $c1*16 + $cr*0.2) / 1000000
+        end
+      elif (.model // "" | test("fable-5-1|mythos-5-1")) then
+        # Fable 5.1 / Mythos 5.1 (sortis le 01/09/2026) : memes $10/$50 et caches write que
+        # Fable 5, mais cache read a $0.25 (x0.025, taux reconduit sur Fable 5.2). Pas de fast mode.
+        ($in*10 + $out*50 + $c5*12.5 + $c1*20 + $cr*0.25) / 1000000
+      elif (.model // "" | test("fable|mythos")) then
+        # Fable 5 / Mythos 5 (et tout autre Fable / Mythos non reconnu) : tarif unique $10/$50
+        # (pas de fast mode). Caches = multiplicateurs officiels (x1.25 / x2 / x0.1) sur le
+        # tarif input. Un futur Fable est a revalider a chaque sortie (5.1 puis 5.2 ont change
+        # le cache read, 5.2 le tarif de base et le fast mode).
+        ($in*10 + $out*50 + $c5*12.5 + $c1*20 + $cr*1) / 1000000
+      elif (.model // "" | test("opus-5-[56]")) then
+        # Opus 5.6 (sorti le 21/12/2026, cible de l alias opus de Claude Code) et Opus 5.5 (sorti
+        # le 22/09/2026) : memes tarifs, standard $4/$20, fast $8/$40 (x2). Caches write aux
+        # multiplicateurs officiels (x1.25 / x2) mais cache read a x0.05 au lieu de x0.1 :
+        # $0.20 en standard, $0.40 en fast. Ecart mesure sur Opus 5.6 contre
+        # cost.total_cost_usd sur une session reelle standard (4 requetes, $0.3377772) : 0 %,
+        # contre +33,1 % au tarif Opus 5. Fast d Opus 5.6 : page de prix, non mesure.
+        # Doit rester AVANT opus-5, qui les capturerait.
+        if .speed == "fast" then
+          ($in*8 + $out*40 + $c5*10 + $c1*16 + $cr*0.4) / 1000000
+        else
+          ($in*4 + $out*20 + $c5*5 + $c1*8 + $cr*0.2) / 1000000
+        end
+      elif (.model // "" | test("opus-5|opus-4-8")) then
+        # Opus 5 et Opus 4.8 : memes tarifs, standard $5/$25 et fast $10/$50
+        # (fast 3x moins cher que celui de 4.6/4.7 a $30/$150). Le fast d Opus 4.8 est retire
+        # depuis le 30/11/2026, son tarif ne sert plus que pour les messages historiques.
+        # Caches = multiplicateurs officiels (x1.25 / x2 / x0.1) sur le prix input.
+        if .speed == "fast" then
+          ($in*10 + $out*50 + $c5*12.5 + $c1*20 + $cr*1) / 1000000
+        else
+          ($in*5 + $out*25 + $c5*6.25 + $c1*10 + $cr*0.5) / 1000000
+        end
+      elif (.model // "" | test("opus-4-[567]")) then
+        # Opus 4.5 / 4.6 / 4.7 : standard $5/$25. Le fast $30/$150 est retire (4.7 renvoie une
+        # erreur, 4.6 tourne en standard avec usage.speed = standard, 4.5 ne l a jamais eu) :
+        # la sous-branche fast ne sert plus que pour d eventuels messages historiques.
+        if .speed == "fast" then
+          ($in*30 + $out*150 + $c5*37.5 + $c1*60 + $cr*3) / 1000000
+        else
+          ($in*5 + $out*25 + $c5*6.25 + $c1*10 + $cr*0.5) / 1000000
+        end
+      elif (.model // "" | test("opus-4-[01]($|[-@])|opus-4($|[-@]2025)")) then
+        # Opus 4 (claude-opus-4-20250514) et Opus 4.1 (claude-opus-4-1-20250805) : tarif legacy
+        # $15/$75. Retires le 15/06 et le 05/08/2026, conserves pour les messages historiques.
+        # Le separateur @ couvre les IDs Google Cloud (claude-opus-4-1@20250805), la fin de
+        # chaine les alias sans date du catalogue Claude Code (claude-opus-4, claude-opus-4-0,
+        # claude-opus-4-1), qui tombaient sinon dans la branche opus generique a $5/$25.
+        ($in*15 + $out*75 + $c5*18.75 + $c1*30 + $cr*1.5) / 1000000
+      elif (.model // "" | test("opus")) then
+        # Tout autre Opus (futur opus-4-9, opus-6...) : hypothese au tarif Opus 4.5 a 5 ($5/$25,
+        # fast x2 comme Opus 5 / 4.8), a revalider a chaque sortie (un opus-5-x autre que 5.5
+        # et 5.6 est capture plus haut par opus-5, fast compris).
+        # Les seuls Opus legacy ($15/$75) sont captures explicitement juste au-dessus.
+        if .speed == "fast" then
+          ($in*10 + $out*50 + $c5*12.5 + $c1*20 + $cr*1) / 1000000
+        else
+          ($in*5 + $out*25 + $c5*6.25 + $c1*10 + $cr*0.5) / 1000000
+        end
+      elif (.model // "" | test("haiku-5-5")) then
+        # Haiku 5.5 (sorti le 07/10/2026, cible de l alias haiku de Claude Code) : premier modele
+        # a tarif par palier de longueur de prompt. Prompt <= 100K tokens : $0.10/$0.50, caches
+        # $0.125 / $0.20 / $0.01 (multiplicateurs standards x1.25 / x2 / x0.1). Prompt > 100K :
+        # tout x5, output compris : $0.50/$2.50, caches $0.625 / $1 / $0.05. Le prompt = input +
+        # cache read + cache write (5 min et 1h), compare STRICTEMENT a 100 000, requete par
+        # requete (tentative par tentative), comme Claude Code (longPrompt.abovePromptTokens).
+        # Ecart mesure contre cost.total_cost_usd sur deux sessions reelles, une sous et une
+        # au-dessus du palier : 0 %. Pas de fast mode, pas de repli de refus. Doit rester AVANT
+        # haiku, qui le facturerait au tarif Haiku 4.5.
+        if ($in + $cr + $c5 + $c1) > 100000 then
+          ($in*0.5 + $out*2.5 + $c5*0.625 + $c1*1 + $cr*0.05) / 1000000
+        else
+          ($in*0.1 + $out*0.5 + $c5*0.125 + $c1*0.2 + $cr*0.01) / 1000000
+        end
+      elif (.model // "" | test("haiku")) then
+        # Haiku 4.5 (et tout autre Haiku non reconnu) : $1/$5. Haiku 3.5 ($0.80/$4) et Haiku 3 sont
+        # retires depuis fevrier / avril 2026. Haiku 5.5 est capture juste au-dessus.
+        ($in*1 + $out*5 + $c5*1.25 + $c1*2 + $cr*0.1) / 1000000
+      elif (.model // "" | test("sonnet-5-[56]")) then
+        # Sonnet 5.6 (sorti le 21/12/2026, cible de l alias sonnet de Claude Code) et Sonnet 5.5
+        # (sorti le 28/09/2026) : $2/$10 et caches write $2.50 / $4 comme Sonnet 5, mais cache
+        # read a x0.05 ($0.10) au lieu de x0.1 ($0.20). Pas de fast mode.
+        # Sonnet 5.6 : ecart mesure contre cost.total_cost_usd sur une session reelle (4 requetes,
+        # $0.1701385) : 0 %, contre +6,5 % au tarif Sonnet 5.
+        # Sonnet 5.5 : baisse du read annoncee par Anthropic le 07/10/2026 (notes de version de la
+        # plateforme : de $0.20 a $0.10), integree ici le 10/11/2026 (palier
+        # tier_2_10_cache_read_0_10 du catalogue Claude Code). Ecart mesure contre cost.total_cost_usd sur une session reelle
+        # (4 requetes, $0.1546946) : 0 %, contre +8,6 % au tarif Sonnet 5.
+        # Doit rester AVANT sonnet-5, qui les capturerait.
+        ($in*2 + $out*10 + $c5*2.5 + $c1*4 + $cr*0.1) / 1000000
+      elif (.model // "" | test("sonnet-5")) then
+        # Sonnet 5 (et tout futur sonnet-5-x non reconnu) : $2/$10. Le tarif de lancement
+        # (annonce jusqu au 31/08/2026) est devenu le tarif standard, la hausse a $3/$15 prevue
+        # le 01/09/2026 est annulee. Sonnet 5.6 et 5.5 sont captures juste au-dessus.
+        # Pas de fast mode. Caches = multiplicateurs officiels (x1.25 / x2 / x0.1).
+        ($in*2 + $out*10 + $c5*2.5 + $c1*4 + $cr*0.2) / 1000000
+      else
+        # Fallback general : Sonnet 4.6 / 4.5 et tout ID non reconnu, $3/$15.
+        ($in*3 + $out*15 + $c5*3.75 + $c1*6 + $cr*0.3) / 1000000
+      end
+    ) | add // 0
+'
+
+# Ecriture puis renommage : un rendu ne lit jamais un cache a moitie ecrit
+write_usage_cache() {
+  local _tmp
+  _tmp=$(mktemp "${_SL_PREFIX}-api-XXXXXX") || return 0
+  echo "$1" > "$_tmp" 2>/dev/null && mv -f "$_tmp" "$USAGE_CACHE" 2>/dev/null || rm -f "$_tmp"
+}
+
+refresh_usage() {
+  # Recuperer le cache precedent pour fallback
+  PREV_USAGE=""; PREV_WEEK_COST="0"; PREV_BLOCK_COST="0"
+  if [ -f "$USAGE_CACHE" ]; then
+    PREV_USAGE=$(cat "$USAGE_CACHE" 2>/dev/null) || PREV_USAGE=""
+    PREV_WEEK_COST=$(echo "$PREV_USAGE" | awk -F'|' '{print $6}') || PREV_WEEK_COST="0"
+    PREV_BLOCK_COST=$(echo "$PREV_USAGE" | awk -F'|' '{print $7}') || PREV_BLOCK_COST="0"
+  fi
+
+  # --- Appel API OAuth usage (sauf pendant le backoff d'un 429 : jeton non lu, API non appelee) ---
+  # Source du token : .credentials.json (Linux/WSL) ou Keychain (defaut macOS).
+  OAUTH_TOKEN=""
+  if ! usage_in_backoff && [ -f "$CLAUDE_DIR/.credentials.json" ]; then
+    OAUTH_TOKEN=$(jq -r '.claudeAiOauth.accessToken // ""' "$CLAUDE_DIR/.credentials.json" 2>/dev/null) || OAUTH_TOKEN=""
+  fi
+  if ! usage_in_backoff && [ -z "$OAUTH_TOKEN" ] && [ "$(uname)" = "Darwin" ]; then
+    # Claude Code stocke le token dans le Keychain par defaut sur macOS, dans une entree
+    # propre a chaque profil : jamais de repli sur celle du profil par defaut pour un autre compte.
+    _KC_JSON=$(security find-generic-password -s "Claude Code-credentials${_PROFILE_SUFFIX}" -a "$USER" -w 2>/dev/null) || _KC_JSON=""
+    if [ -n "$_KC_JSON" ]; then
+      OAUTH_TOKEN=$(printf '%s' "$_KC_JSON" | jq -r '.claudeAiOauth.accessToken // ""' 2>/dev/null) || OAUTH_TOKEN=""
+    fi
+  fi
+  API_RESP=""
+  API_HTTP=0
+
+  _fetch_usage() {
+    local _tmp_file
+    _tmp_file=$(mktemp "${_SL_PREFIX}-api-XXXXXX")
+    API_HTTP=$(curl -s --max-time 5 -o "$_tmp_file" -w "%{http_code}" \
+      -H "Accept: application/json" \
+      -H "Content-Type: application/json" \
+      -H "Authorization: Bearer $OAUTH_TOKEN" \
+      -H "anthropic-beta: oauth-2025-04-20" \
+      -H "User-Agent: claude-code/${VERSION}" \
+      "https://api.anthropic.com/api/oauth/usage" 2>/dev/null) || API_HTTP=0
+    API_RESP=$(cat "$_tmp_file" 2>/dev/null) || API_RESP=""
+    rm -f "$_tmp_file"
+  }
+
+  if [ -n "$OAUTH_TOKEN" ]; then
+    _fetch_usage
+    # Sur 429 : activer le backoff de 10 min
+    if [ "$API_HTTP" = "429" ]; then
+      touch "$USAGE_BACKOFF_FILE" 2>/dev/null || true
+    fi
+  fi
+
+  # Valider que la reponse est bien le JSON de /api/oauth/usage : un objet portant au
+  # moins une des cles five_hour / seven_day / limits. Ne PAS exiger un five_hour non
+  # null : depuis le 31/10/2026 l'API renvoie "five_hour": null sur Max 20x quand le
+  # compte n'a pas de fenetre 5h en cours (Claude Code lui-meme documente ce champ
+  # comme optionnel, present seulement tant que l'API le rapporte). L'ancien test
+  # `jq -e '.five_hour'` rejetait alors toute la reponse et figeait les pourcentages
+  # sur le dernier cache (0 % partout).
+  API_OK=0
+  if [ "$API_HTTP" = "200" ] && echo "$API_RESP" | jq -e 'type == "object" and (has("five_hour") or has("seven_day") or has("limits"))' > /dev/null 2>&1; then
+    API_OK=1
+    USAGE_DATA=$(echo "$API_RESP" | jq -r '
+      [
+        # Quota 5h : chaine vide si l API ne rapporte pas de fenetre 5h (segment masque)
+        (.five_hour.utilization // "" | tostring),
+        (.five_hour.resets_at // "" | tostring),
+        # Quota 7j : seven_day, sinon l entree weekly_all du tableau limits
+        (.seven_day.utilization // ([.limits[]? | select(.kind == "weekly_all")] | first | .percent) // 0 | tostring),
+        (.seven_day.resets_at // ([.limits[]? | select(.kind == "weekly_all")] | first | .resets_at) // "" | tostring),
+        # Quota 7j dedie a Fable : entree weekly_scoped du tableau limits dont
+        # le scope model vise Fable. Chaine vide si absente (segment masque).
+        ([.limits[]? | select(.kind == "weekly_scoped" and ((.scope.model.display_name // "") | test("fable"; "i")))] | first | .percent // "" | tostring)
+      ] | join("|")
+    ' 2>/dev/null) || USAGE_DATA="||0||"
+    # Fenetre 5h deja echue (resets_at passe) : Claude Code la traite comme absente, on
+    # fait pareil (sinon timer a -- et bloc 5h englobant toute la semaine). Un epoch a 0
+    # (date -d indisponible) ne blanchit rien.
+    _R5_ISO=$(echo "$USAGE_DATA" | awk -F'|' '{print $2}')
+    if [ -n "$_R5_ISO" ]; then
+      _R5_EPOCH=$(date -d "$_R5_ISO" +%s 2>/dev/null || echo 0)
+      if [ "$_R5_EPOCH" -gt 0 ] && [ "$_R5_EPOCH" -le "$(date +%s)" ]; then
+        USAGE_DATA=$(echo "$USAGE_DATA" | awk -F'|' '{OFS="|"; $1=""; $2=""; print}')
+      fi
+    fi
+    # Persister dans le fichier durable (survit aux purges /tmp et reboots)
+    echo "$USAGE_DATA" > "$USAGE_SESSION_FILE" 2>/dev/null || true
+  else
+    # API echouee : chaine de fallback
+    # 1) Cache /tmp precedent
+    # 2) Fichier durable ~/.claude/usage-session
+    # 3) Vide / zeros (premier lancement uniquement)
+    if [ -n "$PREV_USAGE" ]; then
+      USAGE_DATA=$(echo "$PREV_USAGE" | awk -F'|' '{OFS="|"; print $1,$2,$3,$4,$5}') || USAGE_DATA="||0||"
+    elif [ -f "$USAGE_SESSION_FILE" ]; then
+      USAGE_DATA=$(cat "$USAGE_SESSION_FILE" 2>/dev/null) || USAGE_DATA="||0||"
+    else
+      USAGE_DATA="||0||"
+    fi
+  fi
+
+  # Pourcentages disponibles tout de suite, avec les couts precedents : le calcul des couts
+  # peut prendre du temps au premier passage, et un arret en route ne doit pas faire
+  # rappeler l'API au rendu suivant.
+  write_usage_cache "${USAGE_DATA}|${PREV_WEEK_COST:-0}|${PREV_BLOCK_COST:-0}"
+
+  # --- Couts session : calcul independant (JSONL locaux, pas l'API) ---
+  RESET_7D_RAW=""
+  RESET_5H_RAW=""
+  WEEK_START=""
+  WEEK_COST=""
+  BLOCK_COST=""
+
+  # Extraire resets_at de l'API si disponible (champs 2 et 4 de USAGE_DATA, deja
+  # normalises : fenetre 5h echue blanchie, repli weekly_all pour le 7j), sinon du cache
+  if [ "$API_OK" = "1" ]; then
+    RESET_5H_RAW=$(echo "$USAGE_DATA" | awk -F'|' '{print $2}')
+    RESET_7D_RAW=$(echo "$USAGE_DATA" | awk -F'|' '{print $4}')
+  fi
+
+  # Fallback : utiliser le fichier week-session existant
+  if [ -z "$RESET_7D_RAW" ] && [ -f "$WEEK_SESSION_FILE" ]; then
+    IFS='|' read -r RESET_7D_RAW WEEK_START < "$WEEK_SESSION_FILE" 2>/dev/null || true
+  fi
+
+  # Fallback 5h (API en echec seulement) : cache precedent → fichier durable → approximation.
+  # Quand l'API a repondu sans fenetre 5h, on ne repeche PAS une vieille fenetre en cache.
+  if [ "$API_OK" != "1" ] && [ -z "$RESET_5H_RAW" ] && [ -n "$PREV_USAGE" ]; then
+    RESET_5H_RAW=$(echo "$PREV_USAGE" | awk -F'|' '{print $2}')
+  fi
+  if [ "$API_OK" != "1" ] && [ -z "$RESET_5H_RAW" ] && [ -f "$USAGE_SESSION_FILE" ]; then
+    RESET_5H_RAW=$(awk -F'|' '{print $2}' "$USAGE_SESSION_FILE" 2>/dev/null)
+  fi
+  # Une fenetre 5h en cache deja echue n'est plus une fenetre : la garder attribuerait
+  # toute la semaine au bloc 5h (cout 5h == cout 7j). Repli sur la fenetre glissante.
+  if [ -n "$RESET_5H_RAW" ]; then
+    _R5_EPOCH=$(date -d "$RESET_5H_RAW" +%s 2>/dev/null || echo 0)
+    if [ "$_R5_EPOCH" -gt 0 ] && [ "$_R5_EPOCH" -le "$(date +%s)" ]; then
+      RESET_5H_RAW=""
+    fi
+  fi
+
+  if [ -n "$RESET_7D_RAW" ]; then
+    NOW_EPOCH=$(date +%s)
+
+    if [ -f "$WEEK_SESSION_FILE" ] && [ -z "$WEEK_START" ]; then
+      IFS='|' read -r STORED_RESET STORED_WEEK_START < "$WEEK_SESSION_FILE" 2>/dev/null || true
+      STORED_RESET_EPOCH=$(date -d "$STORED_RESET" +%s 2>/dev/null || echo 0)
+
+      # Regen si : (a) reset stocke depasse, (b) premier run, OU (c) l'API retourne
+      # un resets_at different (reset server-side anticipe par Anthropic).
+      if [ "$RESET_7D_RAW" != "$STORED_RESET" ] || [ "$NOW_EPOCH" -ge "$STORED_RESET_EPOCH" ] || [ "$STORED_RESET_EPOCH" = "0" ]; then
+        WEEK_START=$(date -u -d "$RESET_7D_RAW - 7 days" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")
+        echo "${RESET_7D_RAW}|${WEEK_START}" > "$WEEK_SESSION_FILE" 2>/dev/null || true
+      else
+        WEEK_START="$STORED_WEEK_START"
+      fi
+    elif [ -z "$WEEK_START" ]; then
+      WEEK_START=$(date -u -d "$RESET_7D_RAW - 7 days" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")
+      echo "${RESET_7D_RAW}|${WEEK_START}" > "$WEEK_SESSION_FILE" 2>/dev/null || true
+    fi
+  fi
+
+  if [ -n "$WEEK_START" ]; then
+    # Un extrait par JSONL, refait seulement quand le JSONL a change : apres le premier passage,
+    # seules les sessions en cours sont relues (relire toute la semaine prenait 29 s pour 6,6 Go,
+    # et Claude Code annulait le rendu avant la fin : chiffres figes, API rappelee en boucle).
+    # L'extrait prend la date du DEBUT du passage : une ecriture arrivee pendant la lecture le
+    # fera relire au passage suivant.
+    mkdir -p -m 700 "$EXTRACT_DIR" 2>/dev/null || true
+    _REF=$(mktemp "${_SL_PREFIX}-api-XXXXXX") || _REF=""
+    while IFS= read -r -d '' _f; do
+      _x="$EXTRACT_DIR/${_f#"$CLAUDE_DIR/projects/"}.x"
+      if [ ! -e "$_x" ] || [ "$_f" -nt "$_x" ]; then
+        [ -d "${_x%/*}" ] || mkdir -p "${_x%/*}" 2>/dev/null || true
+        grep -F '"type":"assistant"' "$_f" 2>/dev/null | jq -cR "$EXTRACT_JQ" > "$_x.tmp" 2>/dev/null || true
+        [ -z "$_REF" ] || touch -r "$_REF" "$_x.tmp" 2>/dev/null || true
+        mv -f "$_x.tmp" "$_x" 2>/dev/null || true
+      fi
+    done < <(find "$CLAUDE_DIR/projects/" -name '*.jsonl' -mtime -7 -print0 2>/dev/null)
+    [ -z "$_REF" ] || rm -f "$_REF"
+    # Extraits des transcriptions sorties de la fenetre
+    find "$EXTRACT_DIR/" -name '*.x' -mtime +8 -delete 2>/dev/null || true
+    find "$EXTRACT_DIR/" -mindepth 1 -type d -empty -delete 2>/dev/null || true
+
+    # --- Debut de la fenetre 5h ---
+    BLOCK_START=""
+    if [ -n "$RESET_5H_RAW" ]; then
+      BLOCK_START=$(date -u -d "$RESET_5H_RAW - 5 hours" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")
+    else
+      # Approximation : fenetre glissante de 5h depuis maintenant
+      BLOCK_START=$(date -u -d "now - 5 hours" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")
+    fi
+
+    # --- Couts 7j et 5h en une seule lecture des extraits ---
+    _COSTS=$(find "$EXTRACT_DIR/" -name '*.x' -exec cat {} + 2>/dev/null | jq -rs --arg tw "$WEEK_START" --arg tb "$BLOCK_START" \
+      "def cout: $COST_MAP_JQ; [ .[] | select(.ts > \$tw) ] as \$w |
+       \"\(\$w | cout)|\(if \$tb == \"\" then 0 else ([ \$w[] | select(.ts > \$tb) ] | cout) end)\"" 2>/dev/null) || _COSTS=""
+    IFS='|' read -r WEEK_COST BLOCK_COST <<< "$_COSTS" || true
+  fi
+
+  # Fallback : si le calcul a echoue (valeur vide, un vrai $0 reste $0), garder les couts
+  # precedents
+  WEEK_COST="${WEEK_COST:-${PREV_WEEK_COST:-0}}"
+  BLOCK_COST="${BLOCK_COST:-${PREV_BLOCK_COST:-0}}"
+
+  USAGE_DATA="${USAGE_DATA}|${WEEK_COST}|${BLOCK_COST}"
+
+  # Toujours ecrire les 7 champs dans le cache
+  write_usage_cache "$USAGE_DATA"
+}
+
+# --- Verrou : un seul rafraichissement a la fois ---
+# mkdir est atomique sur tous les OS, sans dependance a flock(1), absent de macOS. Le verrou
+# porte le PID et la date : il est repris si le processus n'existe plus, ou apres 15 min.
+REFRESH_LOCK_DIR="${_SL_PREFIX}-rafraichir.lock.d"
+
+refresh_running() {
+  local pid="" ts="" now
+  [ -d "$REFRESH_LOCK_DIR" ] || return 1
+  now=$(date +%s)
+  read -r pid ts < "$REFRESH_LOCK_DIR/pid" 2>/dev/null || true
+  if ! [[ "$pid" =~ ^[1-9][0-9]*$ && "$ts" =~ ^[1-9][0-9]*$ ]]; then
+    # Verrou tout juste cree, PID pas encore ecrit
+    ts=$(stat -c %Y "$REFRESH_LOCK_DIR" 2>/dev/null || echo 0)
+    [ $((now - ts)) -lt 10 ]
+    return
+  fi
+  [ $((now - ts)) -lt 900 ] && kill -0 "$pid" 2>/dev/null
+}
+
+rafraichir() {
+  if ! mkdir "$REFRESH_LOCK_DIR" 2>/dev/null; then
+    refresh_running && return 0
+    rm -f "$REFRESH_LOCK_DIR/pid" 2>/dev/null
+    rmdir "$REFRESH_LOCK_DIR" 2>/dev/null
+    mkdir "$REFRESH_LOCK_DIR" 2>/dev/null || return 0
+  fi
+  echo "$$ $(date +%s)" > "$REFRESH_LOCK_DIR/pid"
+  trap 'rm -f "$REFRESH_LOCK_DIR/pid" 2>/dev/null; rmdir "$REFRESH_LOCK_DIR" 2>/dev/null' EXIT
+  # Priorite basse : la lecture des JSONL ne doit rien prendre aux sessions en cours
+  renice -n 10 "$$" >/dev/null 2>&1 || true
+  # Fichiers temporaires d'un rafraichissement interrompu (dont ceux de l'ancienne version, qui
+  # calculait dans le rendu). Trailing slash obligatoire : sur macOS /tmp est un symlink
+  # (-> private/tmp) que find ne dereference pas sans lui.
+  find "${_SL_PREFIX%/*}/" -maxdepth 1 -type f \( -name "${_SL_PREFIX##*/}-week-raw-*" -o -name "${_SL_PREFIX##*/}-api-*" \) -mmin +15 -delete 2>/dev/null
+  if _status_stale; then refresh_status; fi
+  if usage_cache_stale; then refresh_usage; fi
+  return 0
+}
+
+if [ "${1:-}" = "--rafraichir" ]; then
+  VERSION="${2:-0}"
+  rafraichir || true   # « || true » : leve errexit dans tout le rafraichissement
+  exit 0
+fi
+
+# Lance par le rendu quand un cache est perime. « set -m » donne au processus son propre
+# groupe (macOS n'a pas setsid) : il survit a l'annulation du rendu. Descripteurs fermes :
+# Claude Code n'attend pas sa fin.
+lancer_rafraichissement() {
+  { _status_stale || usage_cache_stale; } || return 0
+  if refresh_running; then return 0; fi
+  ( set -m; "$BASH" "${BASH_SOURCE[0]}" --rafraichir "$VERSION" </dev/null >/dev/null 2>&1 & ) >/dev/null 2>&1 || true
+}
 
 # --- Extraction JSON en un seul appel jq ---
 # Bug fix : eval "" retourne 0, donc le fallback || ne s'execute jamais.
@@ -290,52 +828,7 @@ LINE1="${LINE1}$(printf '%b' "${SEP}${WHITE}${BOLD}")${PROJECT}$(printf '%b' "${
 # Version
 LINE1="${LINE1}$(printf '%b' "${SEP}${DIM}${GRAY}")v${VERSION}$(printf '%b' "${RST}")"
 
-# Status Claude (status.claude.com — cache 60s)
-STATUS_CACHE="${_SL_PREFIX}-status-cache"
-STATUS_CACHE_TTL=60
-
-_status_stale() {
-  [ ! -f "$STATUS_CACHE" ] && return 0
-  [ $(($(date +%s) - $(stat -c %Y "$STATUS_CACHE" 2>/dev/null || echo 0))) -gt "$STATUS_CACHE_TTL" ]
-}
-
-if _status_stale; then
-  # summary.json inclut incidents, composants et maintenances programmees
-  _STATUS_JSON=$(curl -sf --max-time 3 "https://status.claude.com/api/v2/summary.json" 2>/dev/null) || _STATUS_JSON=""
-  if [ -n "$_STATUS_JSON" ]; then
-    echo "$_STATUS_JSON" | jq -r '
-      # Severite des incidents non resolus
-      (
-        [.incidents // [] | .[] | select(.resolved_at == null) | .impact] |
-        if any(. == "critical") then 4
-        elif any(. == "major") then 3
-        elif any(. == "minor") then 2
-        else 0 end
-      ) as $inc |
-      # Severite des composants (pire etat)
-      (
-        [.components // [] | .[] | .status] |
-        if any(. == "major_outage") then 4
-        elif any(. == "partial_outage") then 3
-        elif any(. == "degraded_performance") then 2
-        elif any(. == "under_maintenance") then -1
-        else 0 end
-      ) as $comp |
-      # Maintenance en cours
-      (
-        [.scheduled_maintenances // [] | .[] | select(.status == "in_progress")] | length > 0
-      ) as $maint |
-      # Priorite : pire severite, puis maintenance
-      if ($inc >= $comp and $inc > 0) then
-        (if $inc >= 4 then "critical" elif $inc >= 3 then "major" else "minor" end)
-      elif $comp > 0 then
-        (if $comp >= 4 then "critical" elif $comp >= 3 then "major" else "minor" end)
-      elif $comp == -1 or $maint then "maintenance"
-      else "none" end
-    ' > "$STATUS_CACHE" 2>/dev/null || true
-  fi
-fi
-
+# Status Claude (status.claude.com — cache 60s, tenu a jour en arriere-plan)
 STATUS_IND=$(cat "$STATUS_CACHE" 2>/dev/null) || STATUS_IND="none"
 DOT="\xe2\x97\x8f"  # ●
 case "$STATUS_IND" in
@@ -396,439 +889,15 @@ LINE2="${BAR_SEGMENT}$(printf '%b' "${SEP}")${SESSION_SEGMENT}$(printf '%b' "${S
 # ============================================================================
 # LIGNE 3 : Usage reel via API OAuth Anthropic (5h + 7j + Fable 7j)
 # Source : /api/oauth/usage — donnees officielles du plan Max20
-# Cache dans /tmp avec TTL de 300s + backoff 600s sur 429 + verrou mkdir multi-instances
+# Cache dans /tmp (TTL 300s), tenu a jour en arriere-plan : voir refresh_usage plus haut
 # ============================================================================
-USAGE_CACHE="${_SL_PREFIX}-usage-cache"
-USAGE_CACHE_TTL=300
-USAGE_BACKOFF_FILE="${_SL_PREFIX}-usage-backoff"
-USAGE_BACKOFF_TTL=600
-USAGE_LOCK_DIR="${_SL_PREFIX}-usage.lock.d"
-USAGE_SESSION_FILE="$CLAUDE_DIR/usage-session"
 
-usage_cache_stale() {
-  [ ! -f "$USAGE_CACHE" ] && return 0
-  local now file_age
-  now=$(date +%s)
-  file_age=$(stat -c %Y "$USAGE_CACHE" 2>/dev/null || echo 0)
-  [ $((now - file_age)) -gt "$USAGE_CACHE_TTL" ]
-}
-
-# Backoff actif apres un 429 : attendre 10 min avant de reessayer
-usage_in_backoff() {
-  [ ! -f "$USAGE_BACKOFF_FILE" ] && return 1
-  local now file_age
-  now=$(date +%s)
-  file_age=$(stat -c %Y "$USAGE_BACKOFF_FILE" 2>/dev/null || echo 0)
-  [ $((now - file_age)) -le "$USAGE_BACKOFF_TTL" ]
-}
-
-if usage_cache_stale && ! usage_in_backoff; then
-  # Recuperer le cache precedent pour fallback
-  PREV_USAGE=""; PREV_WEEK_COST="0"; PREV_BLOCK_COST="0"
-  if [ -f "$USAGE_CACHE" ]; then
-    PREV_USAGE=$(cat "$USAGE_CACHE" 2>/dev/null) || PREV_USAGE=""
-    PREV_WEEK_COST=$(echo "$PREV_USAGE" | awk -F'|' '{print $6}') || PREV_WEEK_COST="0"
-    PREV_BLOCK_COST=$(echo "$PREV_USAGE" | awk -F'|' '{print $7}') || PREV_BLOCK_COST="0"
-  fi
-
-  # --- Appel API OAuth usage (verrou mkdir : un seul process a la fois) ---
-  # Source du token : .credentials.json (Linux/WSL) ou Keychain (defaut macOS).
-  OAUTH_TOKEN=""
-  if [ -f "$CLAUDE_DIR/.credentials.json" ]; then
-    OAUTH_TOKEN=$(jq -r '.claudeAiOauth.accessToken // ""' "$CLAUDE_DIR/.credentials.json" 2>/dev/null) || OAUTH_TOKEN=""
-  fi
-  if [ -z "$OAUTH_TOKEN" ] && [ "$(uname)" = "Darwin" ]; then
-    # Claude Code stocke le token dans le Keychain par defaut sur macOS, dans une entree
-    # propre a chaque profil : jamais de repli sur celle du profil par defaut pour un autre compte.
-    _KC_JSON=$(security find-generic-password -s "Claude Code-credentials${_PROFILE_SUFFIX}" -a "$USER" -w 2>/dev/null) || _KC_JSON=""
-    if [ -n "$_KC_JSON" ]; then
-      OAUTH_TOKEN=$(printf '%s' "$_KC_JSON" | jq -r '.claudeAiOauth.accessToken // ""' 2>/dev/null) || OAUTH_TOKEN=""
-    fi
-  fi
-  API_RESP=""
-  API_HTTP=0
-
-  _fetch_usage() {
-    local _tmp_file
-    _tmp_file=$(mktemp "${_SL_PREFIX}-api-XXXXXX")
-    API_HTTP=$(curl -s --max-time 5 -o "$_tmp_file" -w "%{http_code}" \
-      -H "Accept: application/json" \
-      -H "Content-Type: application/json" \
-      -H "Authorization: Bearer $OAUTH_TOKEN" \
-      -H "anthropic-beta: oauth-2025-04-20" \
-      -H "User-Agent: claude-code/${VERSION}" \
-      "https://api.anthropic.com/api/oauth/usage" 2>/dev/null) || API_HTTP=0
-    API_RESP=$(cat "$_tmp_file" 2>/dev/null) || API_RESP=""
-    rm -f "$_tmp_file"
-  }
-
-  # Verrou non-bloquant portable : mkdir est atomique sur tous les OS, sans
-  # dependance a flock(1) qui n'existe pas sur macOS (le shim le neutralisait
-  # en no-op, donc toutes les instances appelaient l'API en parallele). Un
-  # verrou plus vieux que 30s est repute orphelin (process mort) et casse :
-  # la section critique (curl --max-time 5) ne depasse jamais quelques secondes.
-  _usage_lock_acquire() {
-    if mkdir "$USAGE_LOCK_DIR" 2>/dev/null; then
-      return 0
-    fi
-    local now lock_mtime
-    now=$(date +%s)
-    lock_mtime=$(stat -c %Y "$USAGE_LOCK_DIR" 2>/dev/null || echo "$now")
-    if [ $((now - lock_mtime)) -gt 30 ]; then
-      rmdir "$USAGE_LOCK_DIR" 2>/dev/null || true
-      mkdir "$USAGE_LOCK_DIR" 2>/dev/null && return 0
-    fi
-    return 1
-  }
-
-  if [ -n "$OAUTH_TOKEN" ]; then
-    # Une seule instance appelle l'API, les autres restent sur le fallback cache
-    if _usage_lock_acquire; then
-      _fetch_usage
-      # Sur 429 : activer le backoff de 10 min
-      if [ "$API_HTTP" = "429" ]; then
-        touch "$USAGE_BACKOFF_FILE" 2>/dev/null || true
-      fi
-      rmdir "$USAGE_LOCK_DIR" 2>/dev/null || true
-    fi
-  fi
-
-  # Valider que la reponse est bien le JSON de /api/oauth/usage : un objet portant au
-  # moins une des cles five_hour / seven_day / limits. Ne PAS exiger un five_hour non
-  # null : depuis le 31/10/2026 l'API renvoie "five_hour": null sur Max 20x quand le
-  # compte n'a pas de fenetre 5h en cours (Claude Code lui-meme documente ce champ
-  # comme optionnel, present seulement tant que l'API le rapporte). L'ancien test
-  # `jq -e '.five_hour'` rejetait alors toute la reponse et figeait les pourcentages
-  # sur le dernier cache (0 % partout).
-  API_OK=0
-  if [ "$API_HTTP" = "200" ] && echo "$API_RESP" | jq -e 'type == "object" and (has("five_hour") or has("seven_day") or has("limits"))' > /dev/null 2>&1; then
-    API_OK=1
-    USAGE_DATA=$(echo "$API_RESP" | jq -r '
-      [
-        # Quota 5h : chaine vide si l API ne rapporte pas de fenetre 5h (segment masque)
-        (.five_hour.utilization // "" | tostring),
-        (.five_hour.resets_at // "" | tostring),
-        # Quota 7j : seven_day, sinon l entree weekly_all du tableau limits
-        (.seven_day.utilization // ([.limits[]? | select(.kind == "weekly_all")] | first | .percent) // 0 | tostring),
-        (.seven_day.resets_at // ([.limits[]? | select(.kind == "weekly_all")] | first | .resets_at) // "" | tostring),
-        # Quota 7j dedie a Fable : entree weekly_scoped du tableau limits dont
-        # le scope model vise Fable. Chaine vide si absente (segment masque).
-        ([.limits[]? | select(.kind == "weekly_scoped" and ((.scope.model.display_name // "") | test("fable"; "i")))] | first | .percent // "" | tostring)
-      ] | join("|")
-    ' 2>/dev/null) || USAGE_DATA="||0||"
-    # Fenetre 5h deja echue (resets_at passe) : Claude Code la traite comme absente, on
-    # fait pareil (sinon timer a -- et bloc 5h englobant toute la semaine). Un epoch a 0
-    # (date -d indisponible) ne blanchit rien.
-    _R5_ISO=$(echo "$USAGE_DATA" | awk -F'|' '{print $2}')
-    if [ -n "$_R5_ISO" ]; then
-      _R5_EPOCH=$(date -d "$_R5_ISO" +%s 2>/dev/null || echo 0)
-      if [ "$_R5_EPOCH" -gt 0 ] && [ "$_R5_EPOCH" -le "$(date +%s)" ]; then
-        USAGE_DATA=$(echo "$USAGE_DATA" | awk -F'|' '{OFS="|"; $1=""; $2=""; print}')
-      fi
-    fi
-    # Persister dans le fichier durable (survit aux purges /tmp et reboots)
-    echo "$USAGE_DATA" > "$USAGE_SESSION_FILE" 2>/dev/null || true
-  else
-    # API echouee : chaine de fallback
-    # 1) Cache /tmp precedent
-    # 2) Fichier durable ~/.claude/usage-session
-    # 3) Vide / zeros (premier lancement uniquement)
-    if [ -n "$PREV_USAGE" ]; then
-      USAGE_DATA=$(echo "$PREV_USAGE" | awk -F'|' '{OFS="|"; print $1,$2,$3,$4,$5}') || USAGE_DATA="||0||"
-    elif [ -f "$USAGE_SESSION_FILE" ]; then
-      USAGE_DATA=$(cat "$USAGE_SESSION_FILE" 2>/dev/null) || USAGE_DATA="||0||"
-    else
-      USAGE_DATA="||0||"
-    fi
-  fi
-
-  # --- Couts session : calcul independant (JSONL locaux, pas l'API) ---
-  WEEK_SESSION_FILE="$CLAUDE_DIR/week-session"
-  RESET_7D_RAW=""
-  RESET_5H_RAW=""
-  WEEK_START=""
-
-  # Extraire resets_at de l'API si disponible (champs 2 et 4 de USAGE_DATA, deja
-  # normalises : fenetre 5h echue blanchie, repli weekly_all pour le 7j), sinon du cache
-  if [ "$API_OK" = "1" ]; then
-    RESET_5H_RAW=$(echo "$USAGE_DATA" | awk -F'|' '{print $2}')
-    RESET_7D_RAW=$(echo "$USAGE_DATA" | awk -F'|' '{print $4}')
-  fi
-
-  # Fallback : utiliser le fichier week-session existant
-  if [ -z "$RESET_7D_RAW" ] && [ -f "$WEEK_SESSION_FILE" ]; then
-    IFS='|' read -r RESET_7D_RAW WEEK_START < "$WEEK_SESSION_FILE" 2>/dev/null || true
-  fi
-
-  # Fallback 5h (API en echec seulement) : cache precedent → fichier durable → approximation.
-  # Quand l'API a repondu sans fenetre 5h, on ne repeche PAS une vieille fenetre en cache.
-  if [ "$API_OK" != "1" ] && [ -z "$RESET_5H_RAW" ] && [ -n "$PREV_USAGE" ]; then
-    RESET_5H_RAW=$(echo "$PREV_USAGE" | awk -F'|' '{print $2}')
-  fi
-  if [ "$API_OK" != "1" ] && [ -z "$RESET_5H_RAW" ] && [ -f "$USAGE_SESSION_FILE" ]; then
-    RESET_5H_RAW=$(awk -F'|' '{print $2}' "$USAGE_SESSION_FILE" 2>/dev/null)
-  fi
-  # Une fenetre 5h en cache deja echue n'est plus une fenetre : la garder attribuerait
-  # toute la semaine au bloc 5h (cout 5h == cout 7j). Repli sur la fenetre glissante.
-  if [ -n "$RESET_5H_RAW" ]; then
-    _R5_EPOCH=$(date -d "$RESET_5H_RAW" +%s 2>/dev/null || echo 0)
-    if [ "$_R5_EPOCH" -gt 0 ] && [ "$_R5_EPOCH" -le "$(date +%s)" ]; then
-      RESET_5H_RAW=""
-    fi
-  fi
-
-  if [ -n "$RESET_7D_RAW" ]; then
-    NOW_EPOCH=$(date +%s)
-
-    if [ -f "$WEEK_SESSION_FILE" ] && [ -z "$WEEK_START" ]; then
-      IFS='|' read -r STORED_RESET STORED_WEEK_START < "$WEEK_SESSION_FILE" 2>/dev/null || true
-      STORED_RESET_EPOCH=$(date -d "$STORED_RESET" +%s 2>/dev/null || echo 0)
-
-      # Regen si : (a) reset stocke depasse, (b) premier run, OU (c) l'API retourne
-      # un resets_at different (reset server-side anticipe par Anthropic).
-      if [ "$RESET_7D_RAW" != "$STORED_RESET" ] || [ "$NOW_EPOCH" -ge "$STORED_RESET_EPOCH" ] || [ "$STORED_RESET_EPOCH" = "0" ]; then
-        WEEK_START=$(date -u -d "$RESET_7D_RAW - 7 days" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")
-        echo "${RESET_7D_RAW}|${WEEK_START}" > "$WEEK_SESSION_FILE" 2>/dev/null || true
-      else
-        WEEK_START="$STORED_WEEK_START"
-      fi
-    elif [ -z "$WEEK_START" ]; then
-      WEEK_START=$(date -u -d "$RESET_7D_RAW - 7 days" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")
-      echo "${RESET_7D_RAW}|${WEEK_START}" > "$WEEK_SESSION_FILE" 2>/dev/null || true
-    fi
-  fi
-
-  if [ -n "$WEEK_START" ]; then
-    # mktemp : fichier temporaire unique par process. Un chemin partage entre
-    # instances paralleles se faisait tronquer/supprimer en pleine lecture,
-    # ce qui remettait les couts 5h/7j a zero de maniere aleatoire.
-    # Purge prealable des orphelins (> 5 min) : une instance tuee en plein
-    # calcul (timeout statusline) laisse son mktemp derriere elle. Le filtre
-    # par age ne touche jamais le fichier d'une instance vivante. Trailing
-    # slash obligatoire : sur macOS /tmp est un symlink (-> private/tmp) que
-    # find ne dereference pas sans lui.
-    find "${_SL_PREFIX%/*}/" -maxdepth 1 -name "${_SL_PREFIX##*/}-week-raw-*" -mmin +5 -delete 2>/dev/null || true
-    WEEK_TMP=$(mktemp "${_SL_PREFIX}-week-raw-XXXXXX")
-    # Un enregistrement par LIGNE JSONL (cle reqId nue, la dedup par requete se fait plus
-    # bas : derniere ligne = compteurs definitifs), portant un tableau attempts des tentatives
-    # facturables. Cas normal : 1 tentative = usage de premier niveau. Cas fallback cote
-    # serveur (refus Fable / Opus 5 a 5.6 / Sonnet 5.5 et 5.6 -> modele de repli) : usage.iterations est le
-    # registre officiel de facturation, chaque tentative etant facturee au tarif de SON modele et
-    # a SA vitesse (un repli peut surcharger speed ; a defaut, speed de la requete). Une tentative
-    # sans aucun output (refus avant le premier token) n'est pas facturee, de meme qu'un refus sec
-    # (stop_reason refusal sans output) hors fallback -> attempts vide, ce qui neutralise aussi
-    # les lignes de streaming intermediaires de la meme requete.
-    find "$CLAUDE_DIR/projects/" -name "*.jsonl" -mtime -7 -exec \
-      jq -c --arg tw "$WEEK_START" \
-        'select(.type == "assistant" and .timestamp != null and .message.model != null and .timestamp > $tw) |
-         .message.model as $m | (.message.usage.speed // "standard") as $sp |
-         (.message.usage.iterations // []) as $its |
-         {ts: .timestamp, reqId: (.requestId // ""),
-          web_search: (.message.usage.server_tool_use.web_search_requests // 0),
-          attempts: (
-            if ($its | length) > 1 then
-              [ $its[] | select((.output_tokens // 0) > 0) |
-                {model: (.model // $m), speed: (.speed // $sp),
-                 input: (.input_tokens // 0), output: (.output_tokens // 0),
-                 cache_5m: (.cache_creation.ephemeral_5m_input_tokens // 0),
-                 cache_1h: (.cache_creation.ephemeral_1h_input_tokens // 0),
-                 cache_read: (.cache_read_input_tokens // 0)} ]
-            elif ((.message.stop_reason // "") == "refusal") and ((.message.usage.output_tokens // 0) == 0) then
-              []
-            else
-              [ .message.usage |
-                {model: $m, speed: $sp,
-                 input: (.input_tokens // 0), output: (.output_tokens // 0),
-                 cache_5m: (.cache_creation.ephemeral_5m_input_tokens // 0),
-                 cache_1h: (.cache_creation.ephemeral_1h_input_tokens // 0),
-                 cache_read: (.cache_read_input_tokens // 0)} ]
-            end)}' {} + > "$WEEK_TMP" 2>/dev/null || true
-
-    # Prix officiels Anthropic (USD / MTok) — verifies le 22/12/2026 sur
-    # platform.claude.com/docs/en/about-claude/pricing (Fable 5.2, Fable 5.1, Fable 5, Opus 5.6,
-    # Opus 5.5, Opus 5, Opus 4.8, Sonnet 5.6, Sonnet 5.5, Sonnet 5, Haiku 5.5 inclus). Dernier
-    # recoupement avec le catalogue embarque de Claude Code (pricing_tiers) : 2.1.322, le 10/11/2026 ;
-    # il n est plus lisible dans les binaires recents (constate sur 2.1.352 a 2.1.355). Regle des
-    # caches : write 5 min = x1.25 input, write 1h = x2 input, read = x0.1 input, sauf Fable 5.2 /
-    # 5.1 et Mythos 5.2 / 5.1 (read x0.025) et Opus 5.6 / 5.5 et Sonnet 5.6 / 5.5 (read x0.05). En
-    # fast mode, les memes multiplicateurs de cache s'appliquent au tarif input fast. Haiku 5.5 est
-    # le seul modele a tarif par palier de longueur de prompt (tout x5 au-dela de 100K tokens de
-    # prompt, output compris) : le palier est evalue par tentative, exactement comme le fait Claude
-    # Code pour cost.total_cost_usd.
-    # Source UNIQUE partagee par les couts 7j et 5h : les deux jq plus bas l'injectent telle
-    # quelle (chaine shell simple quote : pas d'apostrophe dans les commentaires jq).
-    # Etape 1 : dedup par requete (le streaming ecrit plusieurs lignes JSONL par requete, seule
-    # la derniere porte les compteurs definitifs). Etape 2 : une entree par tentative facturable
-    # (attempts), le web search etant rattache a la derniere tentative, celle qui a servi la
-    # reponse. Etape 3 : tarif par modele.
-    COST_MAP_JQ='
-        group_by(.reqId) | map(last) |
-        [ .[] | . as $r | $r.attempts | to_entries[] |
-          .value + {web_search: (if .key == (($r.attempts | length) - 1) then $r.web_search else 0 end)} ] |
-        map(
-          .input as $in | .output as $out |
-          .cache_5m as $c5 | .cache_1h as $c1 |
-          .cache_read as $cr | (.web_search // 0) as $ws |
-          # Web search cote serveur : $10 / 1000 requetes quel que soit le modele (web fetch gratuit).
-          ($ws * 0.01) +
-          if (.model // "" | test("fable-5-2|mythos-5-2")) then
-            # Fable 5.2 / Mythos 5.2 (sortis le 09/11/2026, cible de l alias fable de Claude Code) :
-            # standard $8/$40 (20 % sous Fable 5.1), caches write $10 / $16, cache read x0.025
-            # ($0.20). Premier Fable a fast mode : $16/$80 (x2), caches $20 / $32 / $0.40 (page de
-            # prix et tarifs fast en dur dans le binaire Claude Code 2.1.322 ; non mesure en session
-            # reelle, le fast mode se payant en credits d usage). Ecart mesure contre
-            # cost.total_cost_usd sur une session reelle standard (4 requetes, $0.8031958) : 0 %.
-            # Doit rester AVANT fable|mythos, qui le facturerait au tarif Fable 5 ($10/$50, cache
-            # read $1).
-            if .speed == "fast" then
-              ($in*16 + $out*80 + $c5*20 + $c1*32 + $cr*0.4) / 1000000
-            else
-              ($in*8 + $out*40 + $c5*10 + $c1*16 + $cr*0.2) / 1000000
-            end
-          elif (.model // "" | test("fable-5-1|mythos-5-1")) then
-            # Fable 5.1 / Mythos 5.1 (sortis le 01/09/2026) : memes $10/$50 et caches write que
-            # Fable 5, mais cache read a $0.25 (x0.025, taux reconduit sur Fable 5.2). Pas de fast mode.
-            ($in*10 + $out*50 + $c5*12.5 + $c1*20 + $cr*0.25) / 1000000
-          elif (.model // "" | test("fable|mythos")) then
-            # Fable 5 / Mythos 5 (et tout autre Fable / Mythos non reconnu) : tarif unique $10/$50
-            # (pas de fast mode). Caches = multiplicateurs officiels (x1.25 / x2 / x0.1) sur le
-            # tarif input. Un futur Fable est a revalider a chaque sortie (5.1 puis 5.2 ont change
-            # le cache read, 5.2 le tarif de base et le fast mode).
-            ($in*10 + $out*50 + $c5*12.5 + $c1*20 + $cr*1) / 1000000
-          elif (.model // "" | test("opus-5-[56]")) then
-            # Opus 5.6 (sorti le 21/12/2026, cible de l alias opus de Claude Code) et Opus 5.5 (sorti
-            # le 22/09/2026) : memes tarifs, standard $4/$20, fast $8/$40 (x2). Caches write aux
-            # multiplicateurs officiels (x1.25 / x2) mais cache read a x0.05 au lieu de x0.1 :
-            # $0.20 en standard, $0.40 en fast. Ecart mesure sur Opus 5.6 contre
-            # cost.total_cost_usd sur une session reelle standard (4 requetes, $0.3377772) : 0 %,
-            # contre +33,1 % au tarif Opus 5. Fast d Opus 5.6 : page de prix, non mesure.
-            # Doit rester AVANT opus-5, qui les capturerait.
-            if .speed == "fast" then
-              ($in*8 + $out*40 + $c5*10 + $c1*16 + $cr*0.4) / 1000000
-            else
-              ($in*4 + $out*20 + $c5*5 + $c1*8 + $cr*0.2) / 1000000
-            end
-          elif (.model // "" | test("opus-5|opus-4-8")) then
-            # Opus 5 et Opus 4.8 : memes tarifs, standard $5/$25 et fast $10/$50
-            # (fast 3x moins cher que celui de 4.6/4.7 a $30/$150). Le fast d Opus 4.8 est retire
-            # depuis le 30/11/2026, son tarif ne sert plus que pour les messages historiques.
-            # Caches = multiplicateurs officiels (x1.25 / x2 / x0.1) sur le prix input.
-            if .speed == "fast" then
-              ($in*10 + $out*50 + $c5*12.5 + $c1*20 + $cr*1) / 1000000
-            else
-              ($in*5 + $out*25 + $c5*6.25 + $c1*10 + $cr*0.5) / 1000000
-            end
-          elif (.model // "" | test("opus-4-[567]")) then
-            # Opus 4.5 / 4.6 / 4.7 : standard $5/$25. Le fast $30/$150 est retire (4.7 renvoie une
-            # erreur, 4.6 tourne en standard avec usage.speed = standard, 4.5 ne l a jamais eu) :
-            # la sous-branche fast ne sert plus que pour d eventuels messages historiques.
-            if .speed == "fast" then
-              ($in*30 + $out*150 + $c5*37.5 + $c1*60 + $cr*3) / 1000000
-            else
-              ($in*5 + $out*25 + $c5*6.25 + $c1*10 + $cr*0.5) / 1000000
-            end
-          elif (.model // "" | test("opus-4-[01]($|[-@])|opus-4($|[-@]2025)")) then
-            # Opus 4 (claude-opus-4-20250514) et Opus 4.1 (claude-opus-4-1-20250805) : tarif legacy
-            # $15/$75. Retires le 15/06 et le 05/08/2026, conserves pour les messages historiques.
-            # Le separateur @ couvre les IDs Google Cloud (claude-opus-4-1@20250805), la fin de
-            # chaine les alias sans date du catalogue Claude Code (claude-opus-4, claude-opus-4-0,
-            # claude-opus-4-1), qui tombaient sinon dans la branche opus generique a $5/$25.
-            ($in*15 + $out*75 + $c5*18.75 + $c1*30 + $cr*1.5) / 1000000
-          elif (.model // "" | test("opus")) then
-            # Tout autre Opus (futur opus-4-9, opus-6...) : hypothese au tarif Opus 4.5 a 5 ($5/$25,
-            # fast x2 comme Opus 5 / 4.8), a revalider a chaque sortie (un opus-5-x autre que 5.5
-            # et 5.6 est capture plus haut par opus-5, fast compris).
-            # Les seuls Opus legacy ($15/$75) sont captures explicitement juste au-dessus.
-            if .speed == "fast" then
-              ($in*10 + $out*50 + $c5*12.5 + $c1*20 + $cr*1) / 1000000
-            else
-              ($in*5 + $out*25 + $c5*6.25 + $c1*10 + $cr*0.5) / 1000000
-            end
-          elif (.model // "" | test("haiku-5-5")) then
-            # Haiku 5.5 (sorti le 07/10/2026, cible de l alias haiku de Claude Code) : premier modele
-            # a tarif par palier de longueur de prompt. Prompt <= 100K tokens : $0.10/$0.50, caches
-            # $0.125 / $0.20 / $0.01 (multiplicateurs standards x1.25 / x2 / x0.1). Prompt > 100K :
-            # tout x5, output compris : $0.50/$2.50, caches $0.625 / $1 / $0.05. Le prompt = input +
-            # cache read + cache write (5 min et 1h), compare STRICTEMENT a 100 000, requete par
-            # requete (tentative par tentative), comme Claude Code (longPrompt.abovePromptTokens).
-            # Ecart mesure contre cost.total_cost_usd sur deux sessions reelles, une sous et une
-            # au-dessus du palier : 0 %. Pas de fast mode, pas de repli de refus. Doit rester AVANT
-            # haiku, qui le facturerait au tarif Haiku 4.5.
-            if ($in + $cr + $c5 + $c1) > 100000 then
-              ($in*0.5 + $out*2.5 + $c5*0.625 + $c1*1 + $cr*0.05) / 1000000
-            else
-              ($in*0.1 + $out*0.5 + $c5*0.125 + $c1*0.2 + $cr*0.01) / 1000000
-            end
-          elif (.model // "" | test("haiku")) then
-            # Haiku 4.5 (et tout autre Haiku non reconnu) : $1/$5. Haiku 3.5 ($0.80/$4) et Haiku 3 sont
-            # retires depuis fevrier / avril 2026. Haiku 5.5 est capture juste au-dessus.
-            ($in*1 + $out*5 + $c5*1.25 + $c1*2 + $cr*0.1) / 1000000
-          elif (.model // "" | test("sonnet-5-[56]")) then
-            # Sonnet 5.6 (sorti le 21/12/2026, cible de l alias sonnet de Claude Code) et Sonnet 5.5
-            # (sorti le 28/09/2026) : $2/$10 et caches write $2.50 / $4 comme Sonnet 5, mais cache
-            # read a x0.05 ($0.10) au lieu de x0.1 ($0.20). Pas de fast mode.
-            # Sonnet 5.6 : ecart mesure contre cost.total_cost_usd sur une session reelle (4 requetes,
-            # $0.1701385) : 0 %, contre +6,5 % au tarif Sonnet 5.
-            # Sonnet 5.5 : baisse du read annoncee par Anthropic le 07/10/2026 (notes de version de la
-            # plateforme : de $0.20 a $0.10), integree ici le 10/11/2026 (palier
-            # tier_2_10_cache_read_0_10 du catalogue Claude Code). Ecart mesure contre cost.total_cost_usd sur une session reelle
-            # (4 requetes, $0.1546946) : 0 %, contre +8,6 % au tarif Sonnet 5.
-            # Doit rester AVANT sonnet-5, qui les capturerait.
-            ($in*2 + $out*10 + $c5*2.5 + $c1*4 + $cr*0.1) / 1000000
-          elif (.model // "" | test("sonnet-5")) then
-            # Sonnet 5 (et tout futur sonnet-5-x non reconnu) : $2/$10. Le tarif de lancement
-            # (annonce jusqu au 31/08/2026) est devenu le tarif standard, la hausse a $3/$15 prevue
-            # le 01/09/2026 est annulee. Sonnet 5.6 et 5.5 sont captures juste au-dessus.
-            # Pas de fast mode. Caches = multiplicateurs officiels (x1.25 / x2 / x0.1).
-            ($in*2 + $out*10 + $c5*2.5 + $c1*4 + $cr*0.2) / 1000000
-          else
-            # Fallback general : Sonnet 4.6 / 4.5 et tout ID non reconnu, $3/$15.
-            ($in*3 + $out*15 + $c5*3.75 + $c1*6 + $cr*0.3) / 1000000
-          end
-        ) | add // 0
-    '
-
-    if [ -s "$WEEK_TMP" ]; then
-      WEEK_COST=$(jq -sc "$COST_MAP_JQ" "$WEEK_TMP" 2>/dev/null) || WEEK_COST="0"
-    else
-      WEEK_COST="0"
-    fi
-
-    # --- Cout 5h : filtrer le meme WEEK_TMP par la fenetre 5h ---
-    BLOCK_COST="0"
-    BLOCK_START=""
-    if [ -n "$RESET_5H_RAW" ]; then
-      BLOCK_START=$(date -u -d "$RESET_5H_RAW - 5 hours" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")
-    else
-      # Approximation : fenetre glissante de 5h depuis maintenant
-      BLOCK_START=$(date -u -d "now - 5 hours" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")
-    fi
-    if [ -n "$BLOCK_START" ] && [ -s "$WEEK_TMP" ]; then
-      BLOCK_COST=$(jq -sc --arg bs "$BLOCK_START" "[ .[] | select(.ts > \$bs) ] | $COST_MAP_JQ" "$WEEK_TMP" 2>/dev/null) || BLOCK_COST="0"
-    fi
-
-    rm -f "$WEEK_TMP"
-  else
-    WEEK_COST="0"
-    BLOCK_COST="0"
-  fi
-
-  # Fallback : si JSONL echoue, garder les couts precedents
-  WEEK_COST="${WEEK_COST:-0}"
-  BLOCK_COST="${BLOCK_COST:-0}"
-  if [ "$WEEK_COST" = "0" ] && [ -n "$PREV_WEEK_COST" ] && [ "$PREV_WEEK_COST" != "0" ]; then
-    WEEK_COST="$PREV_WEEK_COST"
-  fi
-  if [ "$BLOCK_COST" = "0" ] && [ -n "$PREV_BLOCK_COST" ] && [ "$PREV_BLOCK_COST" != "0" ]; then
-    BLOCK_COST="$PREV_BLOCK_COST"
-  fi
-
-  USAGE_DATA="${USAGE_DATA}|${WEEK_COST}|${BLOCK_COST}"
-
-  # Toujours ecrire les 7 champs dans le cache
-  echo "$USAGE_DATA" > "$USAGE_CACHE" 2>/dev/null || true
-else
-  USAGE_DATA=$(cat "$USAGE_CACHE" 2>/dev/null) || USAGE_DATA="||0|||0|0"
+# Le rendu ne lit que le cache. Sans cache (premier lancement, /tmp purge) : derniers
+# pourcentages connus du fichier durable, les couts arrivent avec le premier rafraichissement.
+USAGE_DATA=$(cat "$USAGE_CACHE" 2>/dev/null) || USAGE_DATA=""
+if [ -z "$USAGE_DATA" ]; then
+  USAGE_DATA=$(cat "$USAGE_SESSION_FILE" 2>/dev/null) || USAGE_DATA=""
+  USAGE_DATA="${USAGE_DATA:-||0||}|0|0"
 fi
 
 # Parsing du cache (garantir 7 champs meme si cache ancien/incomplet)
@@ -932,6 +1001,9 @@ if [ -n "$PCT_FABLE_INT" ]; then
 fi
 
 LINE3="${BLOCK_SEG}${WEEK_SEG}${FABLE_SEG}"
+
+# Caches perimes : rafraichissement en arriere-plan, pris en compte au prochain rendu
+lancer_rafraichissement
 
 # ============================================================================
 # SORTIE
