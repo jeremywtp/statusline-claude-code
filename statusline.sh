@@ -682,7 +682,7 @@ refresh_status() {
 # Extraction d'un JSONL : un enregistrement par ligne de reponse (cle reqId nue, la dedup par
 # requete se fait a l'agregation : derniere ligne = compteurs definitifs), portant un tableau
 # attempts des tentatives facturables. Cas normal : 1 tentative = usage de premier niveau. Cas
-# fallback cote serveur (refus Fable / Opus 5.5 / Opus 5 / Sonnet 5.5 -> modele de repli) :
+# fallback cote serveur (refus Fable / Opus 5 a 5.6 / Sonnet 5.5 et 5.6 -> modele de repli) :
 # usage.iterations est le registre officiel de facturation, chaque tentative etant facturee au
 # tarif de SON modele et a SA vitesse (un repli peut surcharger speed ; a defaut, speed de la
 # requete). Une tentative sans aucun output (refus avant le premier token) n'est pas facturee,
@@ -715,15 +715,17 @@ EXTRACT_JQ='
           cache_read: (.cache_read_input_tokens // 0)} ]
      end)}'
 
-    # Prix officiels Anthropic (USD / MTok) — verifies le 10/11/2026 sur
-    # platform.claude.com/docs/en/about-claude/pricing (Fable 5.2, Fable 5.1, Fable 5, Opus 5.5,
-    # Opus 5, Opus 4.8, Sonnet 5.5, Sonnet 5, Haiku 5.5 inclus) et recoupes avec le catalogue
-    # embarque dans Claude Code 2.1.322 (pricing_tiers). Regle des caches : write 5 min = x1.25
-    # input, write 1h = x2 input, read = x0.1 input, sauf Fable 5.2 / 5.1 et Mythos 5.2 / 5.1
-    # (read x0.025) et Opus 5.5 / Sonnet 5.5 (read x0.05). En fast mode, les memes multiplicateurs
-    # de cache s'appliquent au tarif input fast. Haiku 5.5 est le seul modele a tarif par palier de
-    # longueur de prompt (tout x5 au-dela de 100K tokens de prompt, output compris) : le palier est
-    # evalue par tentative, exactement comme le fait Claude Code pour cost.total_cost_usd.
+    # Prix officiels Anthropic (USD / MTok) — verifies le 22/12/2026 sur
+    # platform.claude.com/docs/en/about-claude/pricing (Fable 5.2, Fable 5.1, Fable 5, Opus 5.6,
+    # Opus 5.5, Opus 5, Opus 4.8, Sonnet 5.6, Sonnet 5.5, Sonnet 5, Haiku 5.5 inclus). Dernier
+    # recoupement avec le catalogue embarque de Claude Code (pricing_tiers) : 2.1.322, le 10/11/2026 ;
+    # il n est plus lisible dans les binaires recents (constate sur 2.1.352 a 2.1.355). Regle des
+    # caches : write 5 min = x1.25 input, write 1h = x2 input, read = x0.1 input, sauf Fable 5.2 /
+    # 5.1 et Mythos 5.2 / 5.1 (read x0.025) et Opus 5.6 / 5.5 et Sonnet 5.6 / 5.5 (read x0.05). En
+    # fast mode, les memes multiplicateurs de cache s'appliquent au tarif input fast. Haiku 5.5 est
+    # le seul modele a tarif par palier de longueur de prompt (tout x5 au-dela de 100K tokens de
+    # prompt, output compris) : le palier est evalue par tentative, exactement comme le fait Claude
+    # Code pour cost.total_cost_usd.
     # Source UNIQUE partagee par les couts 7j et 5h : l'agregation plus bas l'injecte telle
     # quelle (chaine shell simple quote : pas d'apostrophe dans les commentaires jq).
     # Etape 1 : dedup par requete (le streaming ecrit plusieurs lignes JSONL par requete, seule
@@ -764,10 +766,14 @@ EXTRACT_JQ='
             # tarif input. Un futur Fable est a revalider a chaque sortie (5.1 puis 5.2 ont change
             # le cache read, 5.2 le tarif de base et le fast mode).
             ($in*10 + $out*50 + $c5*12.5 + $c1*20 + $cr*1) / 1000000
-          elif (.model // "" | test("opus-5-5")) then
-            # Opus 5.5 (sorti le 22/09/2026) : standard $4/$20, fast $8/$40 (x2). Caches write aux
+          elif (.model // "" | test("opus-5-[56]")) then
+            # Opus 5.6 (sorti le 21/12/2026, cible de l alias opus de Claude Code) et Opus 5.5 (sorti
+            # le 22/09/2026) : memes tarifs, standard $4/$20, fast $8/$40 (x2). Caches write aux
             # multiplicateurs officiels (x1.25 / x2) mais cache read a x0.05 au lieu de x0.1 :
-            # $0.20 en standard, $0.40 en fast. Doit rester AVANT opus-5, qui le capturerait.
+            # $0.20 en standard, $0.40 en fast. Ecart mesure sur Opus 5.6 contre
+            # cost.total_cost_usd sur une session reelle standard (4 requetes, $0.3377772) : 0 %,
+            # contre +33,1 % au tarif Opus 5. Fast d Opus 5.6 : page de prix, non mesure.
+            # Doit rester AVANT opus-5, qui les capturerait.
             if .speed == "fast" then
               ($in*8 + $out*40 + $c5*10 + $c1*16 + $cr*0.4) / 1000000
             else
@@ -775,7 +781,8 @@ EXTRACT_JQ='
             end
           elif (.model // "" | test("opus-5|opus-4-8")) then
             # Opus 5 et Opus 4.8 : memes tarifs, standard $5/$25 et fast $10/$50
-            # (fast 3x moins cher que celui de 4.6/4.7 a $30/$150).
+            # (fast 3x moins cher que celui de 4.6/4.7 a $30/$150). Le fast d Opus 4.8 est retire
+            # depuis le 30/11/2026, son tarif ne sert plus que pour les messages historiques.
             # Caches = multiplicateurs officiels (x1.25 / x2 / x0.1) sur le prix input.
             if .speed == "fast" then
               ($in*10 + $out*50 + $c5*12.5 + $c1*20 + $cr*1) / 1000000
@@ -801,7 +808,7 @@ EXTRACT_JQ='
           elif (.model // "" | test("opus")) then
             # Tout autre Opus (futur opus-4-9, opus-6...) : hypothese au tarif Opus 4.5 a 5 ($5/$25,
             # fast x2 comme Opus 5 / 4.8), a revalider a chaque sortie (un opus-5-x autre que 5.5
-            # est capture plus haut par opus-5, fast compris).
+            # et 5.6 est capture plus haut par opus-5, fast compris).
             # Les seuls Opus legacy ($15/$75) sont captures explicitement juste au-dessus.
             if .speed == "fast" then
               ($in*10 + $out*50 + $c5*12.5 + $c1*20 + $cr*1) / 1000000
@@ -827,19 +834,22 @@ EXTRACT_JQ='
             # Haiku 4.5 (et tout autre Haiku non reconnu) : $1/$5. Haiku 3.5 ($0.80/$4) et Haiku 3 sont
             # retires depuis fevrier / avril 2026. Haiku 5.5 est capture juste au-dessus.
             ($in*1 + $out*5 + $c5*1.25 + $c1*2 + $cr*0.1) / 1000000
-          elif (.model // "" | test("sonnet-5-5")) then
-            # Sonnet 5.5 (sorti le 28/09/2026, alias sonnet de Claude Code) : $2/$10 et caches write
-            # $2.50 / $4 comme Sonnet 5, mais cache read a x0.05 ($0.10) au lieu de x0.1 ($0.20).
-            # Baisse annoncee par Anthropic le 07/10/2026 (notes de version de la plateforme : read
-            # de $0.20 a $0.10), integree ici le 10/11/2026 (palier tier_2_10_cache_read_0_10 du
-            # catalogue Claude Code). Ecart mesure contre cost.total_cost_usd sur une session reelle
-            # (4 requetes, $0.1546946) : 0 %, contre +8,6 % au tarif Sonnet 5. Pas de fast mode.
-            # Doit rester AVANT sonnet-5, qui le capturerait.
+          elif (.model // "" | test("sonnet-5-[56]")) then
+            # Sonnet 5.6 (sorti le 21/12/2026, cible de l alias sonnet de Claude Code) et Sonnet 5.5
+            # (sorti le 28/09/2026) : $2/$10 et caches write $2.50 / $4 comme Sonnet 5, mais cache
+            # read a x0.05 ($0.10) au lieu de x0.1 ($0.20). Pas de fast mode.
+            # Sonnet 5.6 : ecart mesure contre cost.total_cost_usd sur une session reelle (4 requetes,
+            # $0.1701385) : 0 %, contre +6,5 % au tarif Sonnet 5.
+            # Sonnet 5.5 : baisse du read annoncee par Anthropic le 07/10/2026 (notes de version de la
+            # plateforme : de $0.20 a $0.10), integree ici le 10/11/2026 (palier
+            # tier_2_10_cache_read_0_10 du catalogue Claude Code). Ecart mesure contre cost.total_cost_usd sur une session reelle
+            # (4 requetes, $0.1546946) : 0 %, contre +8,6 % au tarif Sonnet 5.
+            # Doit rester AVANT sonnet-5, qui les capturerait.
             ($in*2 + $out*10 + $c5*2.5 + $c1*4 + $cr*0.1) / 1000000
           elif (.model // "" | test("sonnet-5")) then
             # Sonnet 5 (et tout futur sonnet-5-x non reconnu) : $2/$10. Le tarif de lancement
             # (annonce jusqu au 31/08/2026) est devenu le tarif standard, la hausse a $3/$15 prevue
-            # le 01/09/2026 est annulee. Sonnet 5.5 est capture juste au-dessus.
+            # le 01/09/2026 est annulee. Sonnet 5.6 et 5.5 sont captures juste au-dessus.
             # Pas de fast mode. Caches = multiplicateurs officiels (x1.25 / x2 / x0.1).
             ($in*2 + $out*10 + $c5*2.5 + $c1*4 + $cr*0.2) / 1000000
           else
@@ -1185,9 +1195,10 @@ L1_CORE=""   # modèle, fast et effort seuls : ce qui reste de l'en-tête quand 
 # Indicateurs Fast mode + Effort level
 # Fast mode — source canonique : .fast_mode du JSON stdin, valeur LIVE de la session
 # (false sur un modele sans fast mode meme si /fast est memorise : seuls Fable 5.2 /
-# Mythos 5.2, Opus 5.5, Opus 5 et Opus 4.8 l'ont ; sur Fable 5.2 il ne s'active que par
-# un /fast lance sur ce modele). Fallback settings.json si Claude Code est trop ancien
-# pour exposer ce champ.
+# Mythos 5.2, Opus 5.6 (Google Cloud seulement a sa sortie), Opus 5.5 et Opus 5 l'ont, celui
+# d'Opus 4.8 etant retire depuis le 30/11/2026 ; sur Fable 5.2 il ne s'active que par un
+# /fast lance sur ce modele). Fallback settings.json si Claude Code est trop ancien pour
+# exposer ce champ.
 if [ -n "$FAST_STDIN" ]; then
   FAST_MODE="$FAST_STDIN"
 else
@@ -1233,13 +1244,13 @@ fi
 
 # Barres verticales style signal pour l'effort level
 # Haiku 4.5 et anterieurs : aucune barre (pas de niveau d'effort) | Fable / Mythos (5, 5.1 et
-# 5.2) + Opus (toutes versions) + Sonnet 5 / 5.5 + Haiku 5.5 : echelle 5 niveaux (xhigh dispo des
-# Opus 4.7, sur Fable / Mythos, sur Sonnet 5 / 5.5 et sur Haiku 5.5) | Sonnet 4.6 & autres :
+# 5.2) + Opus (toutes versions) + Sonnet 5 / 5.5 / 5.6 + Haiku 5.5 : echelle 5 niveaux (xhigh dispo
+# des Opus 4.7, sur Fable / Mythos, sur Sonnet 5 / 5.5 / 5.6 et sur Haiku 5.5) | Sonnet 4.6 & autres :
 # 4 niveaux. On matche tous les Opus plutot qu'une version precise : future-proof (4.8, 4.9...)
 # et sans piege de comparaison de version (4.10 < 4.7 en flottant). Les Opus < 4.7 n'emettent
 # jamais xhigh, donc la 4e graduation reste inutilisee pour eux. Sonnet 5 est le premier Sonnet
-# a supporter xhigh (5 niveaux) ; le motif "Sonnet 5" capture aussi "Sonnet 5.5" (display_name
-# de claude-sonnet-5-5). Haiku 5.5 (display_name "Haiku 5.5", sorti le 07/10/2026) est le
+# a supporter xhigh (5 niveaux) ; le motif "Sonnet 5" capture aussi "Sonnet 5.5" et "Sonnet 5.6"
+# (display_name de claude-sonnet-5-5 et claude-sonnet-5-6). Haiku 5.5 (display_name "Haiku 5.5", sorti le 07/10/2026) est le
 # premier Haiku a effort (low a max, xhigh compris, defaut medium) : son motif "Haiku 5" est
 # teste dans la branche 5 niveaux, AVANT le motif Haiku generique qui masque les barres.
 B="▌"  # ▌ left half block
@@ -1576,8 +1587,10 @@ ligne_serveur
 # ============================================================================
 # RAFRAÎCHISSEMENT : lancé en arrière-plan si un cache est périmé
 # ============================================================================
-# Détaché du rendu (setsid quand il existe), les trois descripteurs fermés : Claude Code
-# n'attend pas sa fin et peut annuler le rendu sans l'interrompre. Le jeton de l'environnement, s'il y en
+# Détaché du rendu (setsid quand il existe, sinon « set -m », qui donne au processus son propre
+# groupe : macOS n'a pas setsid, et un simple « & » meurt avec le groupe d'un rendu annulé), les
+# trois descripteurs fermés : Claude Code n'attend pas sa fin et peut annuler le rendu sans
+# l'interrompre. Le jeton de l'environnement, s'il y en
 # a un, lui est passé par un tube, jamais en argument ni par l'environnement.
 if [ -n "$CACHE_DIR" ] && [ -x "${BASH_SOURCE[0]:-}" ]; then
   _need=0
@@ -1590,7 +1603,7 @@ if [ -n "$CACHE_DIR" ] && [ -x "${BASH_SOURCE[0]:-}" ]; then
     if command -v setsid >/dev/null 2>&1; then
       ( printf '%s' "$_tok" | setsid "${BASH_SOURCE[0]}" --rafraichir "$VERSION" "$RL5_RESET" "$RL7_RESET" >/dev/null 2>&1 & ) >/dev/null 2>&1
     else
-      ( printf '%s' "$_tok" | "${BASH_SOURCE[0]}" --rafraichir "$VERSION" "$RL5_RESET" "$RL7_RESET" >/dev/null 2>&1 & ) >/dev/null 2>&1
+      ( set -m; printf '%s' "$_tok" | "${BASH_SOURCE[0]}" --rafraichir "$VERSION" "$RL5_RESET" "$RL7_RESET" >/dev/null 2>&1 & ) >/dev/null 2>&1
     fi
   fi
 fi
